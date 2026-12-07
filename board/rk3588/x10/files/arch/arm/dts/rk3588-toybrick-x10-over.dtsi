@@ -77,6 +77,19 @@
 			rockchip,pins = <0 RK_PC4 RK_FUNC_GPIO &pcfg_pull_none>;
 		};
 	};
+
+	leds {
+		work_led_gpio: work-led-gpio {
+			rockchip,pins = <3 RK_PB7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	buttons {
+		power_key_gpio: power-key-gpio {
+			rockchip,pins = <4 RK_PD3 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
 };
 
 
@@ -211,6 +224,38 @@
  * 逐路拉起，只有带这个节点的板子才会生效。
  */
 / {
+	adc-keys {
+		compatible = "adc-keys";
+		io-channels = <&saradc 1>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <20>;
+
+		loader-key {
+			label = "loader";
+			linux,code = <116>;
+			press-threshold-microvolt = <17000>;
+		};
+
+		vol-down-key {
+			label = "volume down";
+			linux,code = <114>;
+			press-threshold-microvolt = <416488>;
+		};
+
+		menu-key {
+			label = "menu";
+			linux,code = <139>;
+			press-threshold-microvolt = <889488>;
+		};
+
+		back-key {
+			label = "back";
+			linux,code = <158>;
+			press-threshold-microvolt = <1234488>;
+		};
+	};
+
 	easyaccess {
 		compatible = "evideo,easyaccess";
 		status = "okay";
@@ -219,5 +264,53 @@
 		gpios = <&gpio4 RK_PA7 GPIO_ACTIVE_LOW>,
 			<&gpio0 RK_PC4 GPIO_ACTIVE_HIGH>;
 		gpio-names = "usb20_power", "usb31_power";
+	};
+
+	/*
+	 * 原厂 Android dts（反编译只剩 phandle）里的两组节点，还原成源码写法：
+	 *   work  LED = <0x144 0x0f 0x00>：0x144 是 gpio@fec40000 = GPIO3，
+	 *               pin 15 = B7，高有效，心跳灯
+	 *   power 键  = <0x101 0x1b 0x01>：0x101 是 gpio@fec50000 = GPIO4，
+	 *               pin 27 = D3，低有效，KEY_POWER(116)
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		work_led: work {
+			label = "work";
+			gpios = <&gpio3 RK_PB7 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "heartbeat";
+			pinctrl-names = "default";
+			pinctrl-0 = <&work_led_gpio>;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+
+		power {
+			label = "GPIO Key Power";
+			gpios = <&gpio4 RK_PD3 GPIO_ACTIVE_LOW>;
+			linux,code = <116>;
+			debounce-interval = <100>;
+			wakeup-source;
+			pinctrl-names = "default";
+			pinctrl-0 = <&power_key_gpio>;
+		};
+	};
+
+	/*
+	 * U-Boot 自己读的板级选项：boot-led 指向上面的心跳灯。
+	 * board_r 初始化阶段会 led_boot_blink()，init 跑完 led_boot_on() 常态点亮，
+	 * 也就是"U-Boot 已经起来了"的指示灯；进内核后由 leds-gpio 的 heartbeat 接管。
+	 * gpio-led 只支持 on/off、没有硬件 blink，所以实际效果是从灭到常亮；
+	 * 要真闪得开 CONFIG_LED_SW_BLINK，靠 cyclic 定时器软件翻转。
+	 */
+	options {
+		u-boot {
+			boot-led = <&work_led>;
+			boot-led-period-ms = <500>;
+		};
 	};
 };
