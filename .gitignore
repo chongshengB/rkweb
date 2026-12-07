@@ -1,0 +1,7 @@
+# 派生物与二进制大件，不入库
+/work/prebuilts/gcc/
+/out/
+*.img
+*.tar.gz
+*.dtb
+*.dtbo

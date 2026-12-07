@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Telpo V15B (RK3588) device tree for U-Boot.
+ *
+ * In this Rockchip BSP the SoC nodes (rk3588-base.dtsi) are only pulled in by
+ * arch/arm/dts/rk3588-u-boot.dtsi, i.e. *after* the board file. Anything that
+ * extends a SoC node by label therefore lives in rk3588-telpo-v15b-u-boot.dtsi;
+ * this file keeps only the board identity.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3588.dtsi"
+
+/ {
+	model = "Telpo V15B";
+	compatible = "telpo,v15b", "rockchip,rk3588";
+
+	chosen {
+		stdout-path = "serial2:1500000n8";
+	};
+};

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Toybrick RK3588 X10 (LPDDR4) board device tree for U-Boot.
+ *
+ * Same structure as rk3588-dc-a588.dts: this file only carries the board
+ * identity, all peripherals are in rk3588-toybrick-x10-over.dtsi, which the
+ * build appends last (CONFIG_DEVICE_TREE_INCLUDES).
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3588.dtsi"
+
+/ {
+	/* 网页/大屏上显示的板名，太长了放不下 */
+	model = "TOYBRICK LP4 X10";
+	compatible = "rockchip,rk3588-toybrick-x10", "rockchip,rk3588";
+
+	chosen {
+		stdout-path = "serial2:1500000n8";
+	};
+};

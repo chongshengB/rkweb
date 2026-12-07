@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * rkweb - block device discovery and write protection regions.
+ */
+
+#include <dm.h>
+#include <dm/device-internal.h>
+#include <dm/lists.h>
+#include <dm/uclass.h>
+#include <dm/ofnode.h>
+#include <env.h>
+#include <version.h>
+#include <init.h>
+#include <asm/io.h>
+#include <asm/arch-rockchip/sdram.h>
+#include <asm/global_data.h>
+#include <malloc.h>
+#include <linux/kernel.h>
+#include <linux/string.h>
+#include <vsprintf.h>
+#if CONFIG_IS_ENABLED(PCI)
+#include <pci.h>
+#endif
+
+#include "rkweb.h"
+#include "rkweb_layout.h"
+
+DECLARE_GLOBAL_DATA_PTR;
+
+struct rkweb_iface {
+	enum uclass_id cls;
+	const char *name;
+	const char *probe;
+};
+
+static const struct rkweb_iface ifaces[] = {
+	{ UCLASS_MMC,	"mmc",	"mmc rescan" },
+	{ UCLASS_NVME,	"nvme",	"nvme scan" },
+	{ UCLASS_SCSI,	"scsi",	"scsi scan" },
+	/*
+	 * 必须是 "usb reset" 而不是 "usb start"：do_usb() 里 start 分支
+	 * 一旦 usb_started 就直接 return 0，后插的 U 盘永远不会被枚举。
+	 * reset 会走 usb_stop()（unbind 所有 rh 子设备）+ 重新 scan，
+	 * 网页上点"重新扫描设备"才能真正刷出当前插着的 USB 盘。
+	 */
+	{ UCLASS_USB,	"usb",	"usb reset" },
+	{ UCLASS_AHCI,	"sata",	"scsi scan" },
+	{ UCLASS_VIRTIO, "virtio", NULL },
+};
+
+static const char *rkweb_iface_name(enum uclass_id cls)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ifaces); i++)
+		if (ifaces[i].cls == cls)
+			return ifaces[i].name;
+	return NULL;
+}
+
+static bool rkweb_type_enabled(const char *name)
+{
+	struct rkweb *w = &g_rkweb;
+	int i;
+
+	for (i = 0; i < w->ntype; i++)
+		if (!strcmp(w->type[i], name))
+			return true;
+	return false;
+}
+
+/*
+ * only 非空时只枚举这一种接口（进页面只扫 eMMC/TF 用），
+ * 否则按 DT 的 targets 列表 / 默认那几种。
+ */
+static bool rkweb_scan_want(const char *name, const char *only)
+{
+	if (only)
+		return !strcmp(name, only);
+	return rkweb_type_enabled(name);
+}
+
+static void rkweb_target_add(struct rkweb_target *t, struct blk_desc *desc,
+			     const char *name, const char *pname, int idnum)
+{
+	memset(t, 0, sizeof(*t));
+	t->type = name;
+	t->cls = desc->uclass_id;
+	t->devnum = desc->devnum;
+	t->desc = desc;
+	t->bytes = (u64)desc->lba * desc->blksz;
+	t->ro = false;
+	snprintf(t->id, sizeof(t->id), "%s%d", name, idnum);
+	snprintf(t->label, sizeof(t->label), "%s%d %llu MiB", name, idnum,
+		 t->bytes >> 20);
+	if (pname)
+		snprintf(t->pname, sizeof(t->pname), "%s", pname);
+}
+
+
+#if CONFIG_IS_ENABLED(PCI)
+/* 大类名，够看清是什么设备就行 */
+static const char *rkweb_pci_class_name(u32 cls)
+{
+	switch (cls) {
+	case 0x01: return "storage";
+	case 0x02: return "network";
+	case 0x03: return "display";
+	case 0x04: return "multimedia";
+	case 0x06: return "bridge";
+	case 0x08: return "system";
+	case 0x0c: return "serial";
+	default:   return "device";
+	}
+}
+
+/*
+ * 把枚举到的 PCIe 设备打出来：只报非桥设备，一行一个 vid:did + 类别。
+ * 桥上不去的东西（比如 NVMe 盘、网卡芯片）就是用户想看的"设备名字"。
+ */
+static void rkweb_pci_report(void)
+{
+	struct udevice *dev;
+	u16 vid, did;
+	u32 cls_rev;
+	u8 hdr;
+
+	for (uclass_first_device(UCLASS_PCI, &dev); dev;
+	     uclass_next_device(&dev)) {
+		/*
+		 * PCI uclass 里可能存在尚未 bind 完整的占位设备（plat 为空），
+		 * dm_pci_get_bdf() 会直接解引用它 -> data abort。这里先跳过。
+		 */
+		if (!dev_get_uclass_plat(dev))
+			continue;
+		if (dm_pci_read_config8(dev, PCI_HEADER_TYPE, &hdr))
+			continue;
+		if ((hdr & 0x7f) == PCI_HEADER_TYPE_BRIDGE)
+			continue;
+
+		if (dm_pci_read_config16(dev, PCI_VENDOR_ID, &vid) ||
+		    dm_pci_read_config16(dev, PCI_DEVICE_ID, &did))
+			continue;
+		if (dm_pci_read_config32(dev, PCI_CLASS_REVISION, &cls_rev))
+			cls_rev = 0;
+
+		printf("pcie: %s %04x:%04x (class 0x%02x)\n",
+		       rkweb_pci_class_name(cls_rev >> 24), vid, did,
+		       (u32)(cls_rev >> 24));
+	}
+}
+#else
+static void rkweb_pci_report(void) { }
+#endif
+
+void rkweb_target_scan(const char *only)
+{
+	struct rkweb *w = &g_rkweb;
+	struct udevice *dev;
+	struct {
+		struct udevice *parent;
+		int devnum;
+		int hwpart;
+	} seen[RKWEB_MAX_TARGETS];
+	int i, nseen = 0, usb_seq = 0;
+
+	w->ntgt = 0;
+	w->self = -1;
+
+	/* let every enabled interface enumerate its media once */
+	for (i = 0; i < ARRAY_SIZE(ifaces); i++) {
+		int ret;
+
+		if (!rkweb_scan_want(ifaces[i].name, only))
+			continue;
+#if CONFIG_IS_ENABLED(PCI)
+		/*
+		 * DM 扫描阶段没有把 pcie 节点绑进 UCLASS_PCI（节点 enabled、
+		 * 驱动也链接进 u-boot，但 uclass 是空表）。uclass_get_device_by_ofnode
+		 * 只在已绑定时可用，这里直接調 lists_bind_fdt 手动绑定，
+		 * 再把 bind / probe 两步的返回码都打出来。
+		 */
+		if (ifaces[i].cls == UCLASS_NVME) {
+			struct udevice *bus, *dev;
+			ofnode node;
+			int npci = 0;
+
+			uclass_probe_all(UCLASS_PHY);
+			uclass_probe_all(UCLASS_REGULATOR);
+
+			for (node = ofnode_by_compatible(ofnode_null(),
+							 "rockchip,rk3588-pcie");
+			     ofnode_valid(node);
+			     node = ofnode_by_compatible(node,
+							 "rockchip,rk3588-pcie")) {
+				int br;
+
+				if (!ofnode_is_enabled(node)) {
+					printf("rkweb: pcie %s disabled, skip\n",
+					       ofnode_get_name(node));
+					continue;
+				}
+				dev = NULL;
+				br = lists_bind_fdt(gd->dm_root, node, &dev,
+						    NULL, false);
+				printf("rkweb: pcie %s bind -> %d dev %s\n",
+				       ofnode_get_name(node), br,
+				       dev ? dev->name : "(null)");
+				if (dev)
+					printf("rkweb: pcie %s probe -> %d\n",
+					       dev->name, device_probe(dev));
+			}
+			for (uclass_first_device(UCLASS_PCI, &bus); bus;
+			     uclass_next_device(&bus)) {
+				int pr = device_probe(bus);
+
+				npci++;
+				printf("rkweb: pci dev %s probe %d\n",
+				       bus->name, pr);
+			}
+			printf("rkweb: pci dev(s) %d\n", npci);
+		}
+#endif
+		if (!ifaces[i].probe)
+			continue;
+		printf("rkweb: scan %s: %s\n", ifaces[i].name,
+		       ifaces[i].probe);
+		ret = run_command(ifaces[i].probe, 0);
+		printf("rkweb: scan %s -> ret %d\n", ifaces[i].name, ret);
+	}
+
+	uclass_first_device(UCLASS_BLK, &dev);
+	while (dev && w->ntgt < RKWEB_MAX_TARGETS) {
+		struct blk_desc *desc = dev_get_uclass_plat(dev);
+		const char *name = desc ? rkweb_iface_name(desc->uclass_id) : NULL;
+
+		if (desc && name && desc->lba && rkweb_scan_want(name, only)) {
+			struct udevice *pdev = dev_get_parent(dev);
+			const char *pname = pdev ? pdev->name : "?";
+			bool dup = false;
+			int k, idnum = desc->devnum;
+
+			/*
+			 * 去重键是「父设备指针 + devnum + hwpart」。多个 U 盘在 DM 里
+			 * 都叫 usb_mass_storage，每个盘的第一 LUN devnum 也都是 0，
+			 * 按父设备名去重会把第二个及以后的 U 盘全部当成重复丢掉。
+			 */
+			for (k = 0; k < nseen; k++)
+				if (seen[k].parent == pdev &&
+					seen[k].devnum == desc->devnum &&
+					seen[k].hwpart == desc->hwpart) {
+					dup = true;
+					break;
+				}
+
+			/*
+			 * 生成唯一 id。devnum 不保证跨设备唯一：NVMe 每块盘的命名空间号
+			 * 都从 1 开始，USB 每块盘的 LUN 都是 0，两块盘会拼出同一个 id。
+			 * 这里从 devnum 起找一个没被占用的序号；USB 从独立计数器起算。
+			 */
+			if (!dup) {
+				char tid[RKWEB_ID_LEN];
+
+				if (desc->uclass_id == UCLASS_USB)
+					idnum = usb_seq;
+				for (;;) {
+					int used = 0;
+
+					snprintf(tid, sizeof(tid), "%s%d", name, idnum);
+					for (k = 0; k < w->ntgt; k++)
+						if (!strcmp(w->tgt[k].id, tid)) {
+							used = 1;
+							break;
+						}
+					if (!used)
+						break;
+					idnum++;
+				}
+				if (desc->uclass_id == UCLASS_USB)
+					usb_seq = idnum + 1;
+			}
+
+			printf("rkweb: blk %s parent %s devnum %d lba %llu hwpart %d%s\n",
+			       dev->name, pname, desc->devnum,
+			       (unsigned long long)desc->lba, desc->hwpart,
+			       dup ? " (duplicate, ignored)" : "");
+
+			if (dup) {
+				uclass_next_device(&dev);
+				continue;
+			}
+			if (nseen < RKWEB_MAX_TARGETS) {
+				seen[nseen].parent = pdev;
+				seen[nseen].devnum = desc->devnum;
+				seen[nseen].hwpart = desc->hwpart;
+				nseen++;
+			}
+
+			rkweb_target_add(&w->tgt[w->ntgt], desc, name, pname, idnum);
+			printf("rkweb: target %s  %llu MiB  blksz %lu\n",
+			       w->tgt[w->ntgt].id, w->tgt[w->ntgt].bytes >> 20,
+			       desc->blksz);
+			w->ntgt++;
+		}
+		uclass_next_device(&dev);
+	}
+
+	for (i = 0; i < w->ntgt; i++) {
+		const char *id = w->tgt[i].id;
+		size_t n = strlen(w->self_id);
+
+		if (!strcmp(id, w->self_id) ||
+		    (!strncmp(id, w->self_id, n) && id[n] == '@')) {
+			w->self = i;
+			break;
+		}
+	}
+	if (w->self < 0)
+		printf("rkweb: self %s not present, protection by offset only\n",
+		       w->self_id);
+	if (!w->ntgt)
+		printf("rkweb: no writable block device found\n");
+
+	/* 顺带把 PCIe 上枚举到的设备报一行（没有就是空，链接阶段已报 no pcie device） */
+	rkweb_pci_report();
+}
+
+int rkweb_target_index(const char *id)
+{
+	struct rkweb *w = &g_rkweb;
+	int i;
+
+	if (!id || !id[0])
+		return -1;
+	for (i = 0; i < w->ntgt; i++)
+		if (!strcmp(w->tgt[i].id, id))
+			return i;
+	return -1;
+}
+
+struct blk_desc *rkweb_target_desc(int idx)
+{
+	struct rkweb *w = &g_rkweb;
+
+	if (idx < 0 || idx >= w->ntgt)
+		return NULL;
+
+	return w->tgt[idx].desc;
+}
+
+static u64 rkweb_region_end(const struct rkweb_region *r)
+{
+	return r->off + r->len;
+}
+
+bool rkweb_region_hit(u64 off, u64 len)
+{
+	struct rkweb *w = &g_rkweb;
+	int i;
+
+	for (i = 0; i < w->nregions; i++) {
+		const struct rkweb_region *r = &w->region[i];
+
+		if (off < rkweb_region_end(r) && r->off < off + len)
+			return true;
+	}
+	return false;
+}
+
+/* first protected span inside [from, end), clamped */
+bool rkweb_region_next(u64 from, u64 end, u64 *start, u64 *stop)
+{
+	struct rkweb *w = &g_rkweb;
+	bool found = false;
+	u64 best = 0;
+	int i;
+
+	for (i = 0; i < w->nregions; i++) {
+		const struct rkweb_region *r = &w->region[i];
+		u64 s = max(from, r->off);
+		u64 e = min(end, rkweb_region_end(r));
+
+		if (s >= e)
+			continue;
+		if (!found || s < best) {
+			best = s;
+			*start = s;
+			*stop = e;
+			found = true;
+		}
+	}
+	return found;
+}
+
+static int jcat(char *buf, int len, int pos, const char *fmt, ...)
+{
+	va_list args;
+	int n;
+
+	if (pos >= len)
+		return len;
+	va_start(args, fmt);
+	n = vsnprintf(buf + pos, len - pos, fmt, args);
+	va_end(args);
+	if (n < 0)
+		return pos;
+	return pos + n < len ? pos + n : len;
+}
+
+/* dtb 里的 model，按板级 dts 定义的名字显示；env rkweb_name 可覆盖 */
+static const char *rkweb_board_name(void)
+{
+	static char buf[64];
+	const char *s = env_get("rkweb_name");
+	size_t n;
+
+	if (s && *s)
+		return s;
+
+	s = ofnode_read_string(ofnode_path("/"), "model");
+	if (!s || !*s)
+		return "DC A588";
+
+	/*
+	 * 原厂 model 常是 "Rockchip RK3588 TOYBRICK LP4 X10 Board" 这种长串，
+	 * 网页标题和大屏都放不下，统一去掉 "Rockchip " 前缀和 " Board" 后缀。
+	 */
+	while (!strncmp(s, "Rockchip ", 9))
+		s += 9;
+	strlcpy(buf, s, sizeof(buf));
+	n = strlen(buf);
+	if (n > 6 && !strcmp(buf + n - 6, " Board"))
+		buf[n - 6] = 0;
+	if (!buf[0])
+		return "unknown";
+	return buf;
+}
+
+/*
+ * RK3588 的 gd->ram_size 只统计低位可用窗口（0x0–0xF0000000），高位 bank
+ * 不在里面，8 GB 板会显示成 3.8 GB。
+ *
+ * 不能在这里调 uclass_first_device(UCLASS_RAM) 去拿 ram_info：那会临时 probe
+ * dmc_rk3588，而它依赖的 PMUGRF syscon 在这个时点拿不到，
+ * priv->pmugrf 为 NULL，rockchip_sdram_size() 直接空指针崩掉。
+ * 这里改成直接读 PMU1GRF（syscon@fd58a000）的 os_reg[2]/os_reg[4]，
+ * 和驱动 probe 时算的是一回事：两个通道相加就是整机容量。
+ */
+#define RK3588_PMU1GRF_BASE	0xfd58a000UL
+#define RK3588_OS_REG2_OFF	0x208	/* os_reg[2] */
+#define RK3588_OS_REG4_OFF	0x210	/* os_reg[4] */
+
+unsigned long rkweb_ram_mb(void)
+{
+	const char *env = env_get("rkweb_ram_mb");
+	size_t sz = 0;
+	int i;
+
+	if (env && *env)
+		return simple_strtoul(env, NULL, 10);
+
+	sz = rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF) +
+	     rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF);
+
+	debug("rkweb: dram reg2=%08x reg4=%08x size=%zu\n",
+	      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF)),
+	      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF)), sz);
+
+	if (!sz) {
+		for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)
+			sz += gd->bd->bi_dram[i].size;
+	}
+	if (!sz)
+		sz = gd->ram_size;
+
+	return (unsigned long)(sz >> 20);
+}
+
+int rkweb_targets_json(char *buf, int len)
+{
+	struct rkweb *w = &g_rkweb;
+	int i, j, pos = 0;
+
+	pos = jcat(buf, len, pos,
+		   "{\"version\":\"%s\",\"ip\":\"%s\",\"allow_full\":%d,"
+		   "\"running\":%d,\"model\":\"%s\",\"ram_mb\":%lu,"
+		   "\"uboot\":\"%s\",\"author\":\"CAI\",\"mac\":\"%s\","
+		   "\"targets\":[",
+		   RKWEB_VERSION, w->ip, w->allow_full, w->running,
+		   rkweb_board_name(), rkweb_ram_mb(),
+		   U_BOOT_VERSION,
+		   env_get("ethaddr") ? env_get("ethaddr") : "");
+
+	for (i = 0; i < w->ntgt; i++) {
+		const struct rkweb_target *t = &w->tgt[i];
+
+		if (i)
+			pos = jcat(buf, len, pos, ",");
+		pos = jcat(buf, len, pos,
+			   "{\"id\":\"%s\",\"label\":\"%s\",\"bytes\":%llu,"
+			   "\"self\":%d,\"pdev\":\"%s\",\"skip\":[",
+			   t->id, t->label, t->bytes, w->self == i, t->pname);
+		for (j = 0; j < w->nregions; j++) {
+			pos = jcat(buf, len, pos, "%s[%llu,%llu]",
+				   j ? "," : "",
+				   w->region[j].off, w->region[j].len);
+		}
+		pos = jcat(buf, len, pos, "]}");
+	}
+	pos = jcat(buf, len, pos, "]}");
+
+	return pos;
+}

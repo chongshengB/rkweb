@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Telpo V15B (RK3588) U-Boot quirks.
+ *
+ * 复用 dc-a588 的整条板级管线（RK806/PCIe/eMMC/USB/HDMI/rkdev-web），
+ * 只覆盖 V15B 与 DC-A588 原理图不同的部分：
+ *  - 板载 GMAC 是 fe1c0000(gmac1)，不是 gmac0；PHY 用通用 c22，
+ *    tx_delay 0x37，clock_in_out = input，复位 GPIO3_C1。
+ *  - USB 5V / Hub / USB 网卡 / HDMI 使能脚由板级 easyaccess 驱动
+ *    （复用 X10 的 CONFIG_EASYACCESS_POWER）按 DT 极性拉起。
+ *  - USB3 主机在 fcd00000(usbhost3_0)，不是 dc-a588 的 fc400000。
+ *  - HDMI 只有一路：VP0 -> HDMI0，原厂 1080p60/center logo。
+ */
+
+#include "rk3588-dc-a588-over.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+
+/* ---- DC-A588 专有的 5V rail：V15B 上没有，禁掉 ---- */
+&{/vcc5v0-usb30} {
+	status = "disabled";
+};
+
+&{/vcc5v0-usb30-host} {
+	status = "disabled";
+};
+
+&{/vcc5v0-usbcon} {
+	status = "disabled";
+};
+
+/*
+ * V15B 的电源/使能脚。按原厂 DTB 的 telpo,gpio-ctrl 结构描述，每个子节点
+ * 一路，"gpio"/"gpios" 的 DT 极性即使能电平；新驱动 telpo_gpio_ctrl.c
+ * 在 probe 和 misc_init_r() 各拉一次，防止 PHY/pinctrl 初始化改回去。
+ *
+ *  GPIO1_A0  usb201_hub_pwr （Hub 电源 / Type-C VBUS 同源）
+ *  GPIO1_D2  usbeth_pwr     （AX88179A 供电）
+ *  GPIO1_C4  vcc5v0-host    （USB host 5V 总电源）
+ *  GPIO0_D0  hdmi_power     （原厂 hdmi enable-gpios）
+ *  GPIO3_B2  hub20_rst      （低有效，按原厂运行态保持有效电平）
+ */
+/ {
+	gpio-ctrl {
+		compatible = "telpo,gpio-ctrl";
+		status = "okay";
+		pinctrl-names = "default";
+		pinctrl-0 = <&v15b_hub_pwr_en &v15b_usbeth_pwr_en
+			     &v15b_host_5v_en &v15b_hdmi_en
+			     &v15b_hub_rst_en &v15b_usb_port_pwr_en
+			     &v15b_usb300_rst_en &v15b_usb301_rst_en
+			     &v15b_usb304_pwr_en
+			     &v15b_usb300_in_en &v15b_usb301_in_en>;
+
+		usb201_hub_pwr { gpio = <&gpio1 RK_PA0 GPIO_ACTIVE_HIGH>; };
+		usbeth_pwr     { gpios = <&gpio1 RK_PD2 GPIO_ACTIVE_HIGH>; };
+		vcc5v0_host    { gpios = <&gpio1 RK_PC4 GPIO_ACTIVE_HIGH>; };
+		hdmi_power     { gpios = <&gpio0 RK_PD0 GPIO_ACTIVE_HIGH>; };
+		hub20_rst      { gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_HIGH>; };
+		usb300_rst     { gpios = <&gpio1 RK_PB7 GPIO_ACTIVE_LOW>; };
+		usb301_rst     { gpios = <&gpio1 RK_PD7 GPIO_ACTIVE_LOW>; };
+		usb304_pwr     { gpios = <&gpio1 RK_PB3 GPIO_ACTIVE_HIGH>; };
+		usb300_in      { gpios = <&gpio1 RK_PB6 GPIO_ACTIVE_LOW>; };
+		usb301_in      { gpios = <&gpio1 RK_PD6 GPIO_ACTIVE_LOW>; };
+		ssd_pwr        { gpios = <&gpio4 RK_PA7 GPIO_ACTIVE_HIGH>; };
+
+		/* 原厂每路 USB 端口独立 VBUS 开关，缺一个对应端口就没电 */
+		usb201_pwr     { gpios = <&gpio1 RK_PA1 GPIO_ACTIVE_HIGH>; };
+		usb202_pwr     { gpios = <&gpio1 RK_PA2 GPIO_ACTIVE_HIGH>; };
+		usb203_pwr     { gpios = <&gpio1 RK_PA3 GPIO_ACTIVE_HIGH>; };
+		usb204_pwr     { gpios = <&gpio1 RK_PA4 GPIO_ACTIVE_HIGH>; };
+		usb301_pwr     { gpios = <&gpio1 RK_PA6 GPIO_ACTIVE_HIGH>; };
+		usb302_pwr     { gpios = <&gpio1 RK_PB1 GPIO_ACTIVE_HIGH>; };
+		usb303_pwr     { gpios = <&gpio1 RK_PB2 GPIO_ACTIVE_HIGH>; };
+	};
+
+	aliases {
+		ethernet0 = &gmac1;
+		mmc0 = &sdhci;
+		mmc1 = &sdmmc;
+	};
+};
+
+&pinctrl {
+	usb {
+		v15b_hub_pwr_en: v15b-hub-pwr-en {
+			rockchip,pins = <1 RK_PA0 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usbeth_pwr_en: v15b-usbeth-pwr-en {
+			rockchip,pins = <1 RK_PD2 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_host_5v_en: v15b-host-5v-en {
+			rockchip,pins = <1 RK_PC4 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usb_port_pwr_en: v15b-usb-port-pwr-en {
+			rockchip,pins = <1 RK_PA1 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PA2 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PA3 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PA4 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PA6 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PB1 RK_FUNC_GPIO &pcfg_pull_none>,
+					<1 RK_PB2 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	hdmi {
+		v15b_hdmi_en: v15b-hdmi-en {
+			rockchip,pins = <0 RK_PD0 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	gpio {
+		v15b_hub_rst_en: v15b-hub-rst-en {
+			rockchip,pins = <3 RK_PB2 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usb300_rst_en: v15b-usb300-rst-en {
+			rockchip,pins = <1 RK_PB7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usb301_rst_en: v15b-usb301-rst-en {
+			rockchip,pins = <1 RK_PD7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usb304_pwr_en: v15b-usb304-pwr-en {
+			rockchip,pins = <1 RK_PB3 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usb300_in_en: v15b-usb300-in-en {
+			rockchip,pins = <1 RK_PB6 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		v15b_usb301_in_en: v15b-usb301-in-en {
+			rockchip,pins = <1 RK_PD6 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+/* ---- GMAC: dc-a588 用的是 gmac0，V15B 用 gmac1 ---- */
+/* 彻底删掉 gmac0/mdio0，避免残留的 MDIO 总线同名 */
+/delete-node/ &gmac0;
+
+&gmac1 {
+	bootph-all;
+	clock_in_out = "input";
+	phy-mode = "rgmii-rxid";
+	/* 原厂 gmac1 的 7 组 pinctrl：少一组都起不了链路 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&gmac1_miim &gmac1_tx_bus2 &gmac1_rx_bus2
+		     &gmac1_rgmii_clk &gmac1_rgmii_bus
+		     &gmac1_clkinout &eth1_pins>;
+	tx_delay = <0x37>;
+	snps,reset-gpio = <&gpio3 RK_PC1 GPIO_ACTIVE_LOW>;
+	snps,reset-active-low;
+	snps,reset-delays-us = <0 50000 100000>;
+	phy-handle = <&v15b_phy0>;
+	status = "okay";
+};
+
+&mdio1 {
+	v15b_phy0: ethernet-phy@1 {
+		/* 原厂 dts 只写通用 c22，不绑 RTL8211F 私有 ID */
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <1>;
+	};
+};
+
+/* ---- eMMC: 原厂是 HS400 ES，不是 dc-a588 的 HS200 ---- */
+&sdhci {
+	/delete-property/ mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	mmc-hs400-enhanced-strobe;
+};
+
+/*
+ * ---- USB ----
+ * 原厂 USB3 主机是 fcd00000(usbhost3_0)，OTG 是 peripheral；
+ * dc-a588 那份把 fc400000 当主机，必须关掉，否则 XHCI probe 会卡。
+ * 电源/supply 关联全部删掉，VBUS 只由 easyaccess 驱动拉 GPIO，
+ * 避免 usb reset 时 regulator 把电关掉。
+ */
+&usbdrd3_1 {
+	status = "disabled";
+};
+
+&usbdrd_dwc3_1 {
+	status = "disabled";
+};
+
+&usbhost3_0 {
+	status = "okay";
+};
+
+&usbhost_dwc3_0 {
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usb_host0_ehci {
+	/delete-property/ vbus-supply;
+};
+
+&usb_host0_ohci {
+	/delete-property/ vbus-supply;
+};
+
+&usb_host1_ehci {
+	/delete-property/ vbus-supply;
+};
+
+&usb_host1_ohci {
+	/delete-property/ vbus-supply;
+};
+
+&u2phy0_otg {
+	/delete-property/ vbus-supply;
+};
+
+&u2phy1_otg {
+	/delete-property/ vbus-supply;
+};
+
+&u2phy2_host {
+	/delete-property/ phy-supply;
+};
+
+&u2phy3_host {
+	/delete-property/ phy-supply;
+};
+
+&u2phy0 { bootph-all; };
+&u2phy0_otg { bootph-all; };
+&u2phy1 { bootph-all; };
+&u2phy1_otg { bootph-all; };
+&u2phy2 { bootph-all; };
+&u2phy2_host { bootph-all; };
+&u2phy3 { bootph-all; };
+&u2phy3_host { bootph-all; };
+&usbdp_phy0 { bootph-all; };
+&usbdp_phy1 { bootph-all; };
+
+/* ---- rkweb: 保持 DHCP，不写 address ---- */
+&{/rkdev-web} {
+	/* 基线那两路 pinctrl 是 DC-A588 的 VBUS 脚，V15B 上不要用 */
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	self = "mmc0";
+	/* 四类都列上：NVMe 靠 pci enum，SATA/USB 盘靠 scsi scan，否则刷不到 */
+	targets = "mmc0", "nvme0", "scsi0", "usb0";
+	port = <80>;
+	window = <0x100000>;
+	allow-full-write;
+};
+
+/*
+ * ---- HDMI: 按原厂 DTB 只开 HDMI0(VP0)，1080p60，center logo ----
+ * dc-a588 基线里的 HDMI1 关掉；route 参数抄原厂 route-hdmi0。
+ */
+&{/hdmi1-con} {
+	status = "disabled";
+};
+
+&route_hdmi1 {
+	status = "disabled";
+};
+
+&hdmi1 {
+	status = "disabled";
+};
+
+&hdptxphy_hdmi1 {
+	status = "disabled";
+};
+
+&display_subsystem {
+	route {
+		route_hdmi0: route-hdmi0 {
+			status = "okay";
+			connect = <&vp0_out_hdmi0>;
+			logo,uboot = "logo.bmp";
+			logo,kernel = "logo_kernel.bmp";
+			logo,mode = "center";
+			charge_logo,mode = "center";
+			logo,bpp = <32>;
+			logo,width = <654>;
+			logo,height = <270>;
+			logo,offset = <0xad000>;
+			overscan,left_margin = <100>;
+			overscan,right_margin = <100>;
+			overscan,top_margin = <100>;
+			overscan,bottom_margin = <100>;
+			video,aspect_ratio = <2>;
+			video,flags = <5>;
+			video,vrefresh = <60>;
+			video,clock = <148500000>;
+			video,hdisplay = <1920>;
+			video,vdisplay = <1080>;
+			video,crtc_hsync_end = <2052>;
+			video,crtc_vsync_end = <1089>;
+			force-output;
+
+			force_timing {
+				clock-frequency = <148500000>;
+				hactive = <1920>;
+				hfront-porch = <88>;
+				hback-porch = <148>;
+				hsync-len = <44>;
+				vactive = <1080>;
+				vfront-porch = <4>;
+				vback-porch = <36>;
+				vsync-len = <5>;
+				hsync-active = <0>;
+				vsync-active = <1>;
+				de-active = <1>;
+				pixelclk-active = <0>;
+			};
+		};
+	};
+};
+
+&hdmi0 {
+	status = "okay";
+	enable-gpios = <&gpio0 RK_PD0 GPIO_ACTIVE_HIGH>;
+};
+
+&hdptxphy_hdmi0 {
+	status = "okay";
+};
+
+/* ---- NVMe 供电与复位：按原厂 5.1 内核 dtb 补齐 ----
+ * 原厂 dts: SSD 挂在 pcie@fe190000，vpcie3v3-supply = <&vcc3V3_pciessd>
+ * (regulator-fixed 3.3V, gpios = <&gpio4 7 0> = GPIO4_A7, 高有效,
+ *  startup-delay 7500us)，reset-gpios = <&gpio3 25 0> = GPIO3_D1 高有效。
+ * U-Boot 之前两样都没有：3.3V 开关没人拉、PERST# 指到 gpio1 B4(且申请不到)，
+ * 盘能枚举但一写数据就掉链。
+ */
+/ {
+	vcc3v3_pciessd: regulator-vcc3v3-pciessd {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_pciessd";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		enable-active-high;
+		gpio = <&gpio4 RK_PA7 GPIO_ACTIVE_HIGH>;
+		startup-delay-us = <7500>;
+	};
+};
+
+/*
+ * V15B 只有一条 NVMe 插槽，原厂 DTB 把 SSD 接在 pcie@fe190000(pcie2x1l2)。
+ * 供电/复位必须挂在这个控制器上；fe170000/fe180000 在 V15B 上没有设备，
+ * 关掉，避免它们的 probe/重试去动共享电源。
+ */
+&pcie2x1l0 {
+	status = "disabled";
+};
+
+&pcie2x1l1 {
+	status = "disabled";
+};
+
+&pcie2x1l2 {
+	/*
+	 * U-Boot 的 pcie_dw_rockchip 驱动按 "pcie-dbi"/"pcie-apb" 查资源，
+	 * 通用 rk3588 dtsi 里是 Linux 的 "dbi"/"apb"，名字对不上会让
+	 * dev_read_resource_byname 直接返回 -ENODEV，且这条路径不打日志。
+	 * 与 dc-a588 保持一致，显式给出 U-Boot 侧命名。
+	 */
+	reg-names = "pcie-dbi", "pcie-apb", "config";
+	reset-gpios = <&gpio3 RK_PD1 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&vcc3v3_pciessd>;
+	status = "okay";
+};
+
+/*
+ * NVMe 用 combphy0_ps；dc-a588 基线把 sata0 也配在同一个 combphy 上，
+ * V15B 没有 SATA，必须关掉，否则两者抢 PHY，NVMe 写入时会掉链路。
+ */
+&sata0 {
+	status = "disabled";
+};
+
+
+/*
+ * 按键：原厂 Linux dts 的 adc-keys（SARADC 通道 1）。
+ * U-Boot 只用它在启动窗口里判断要不要进网页刷机。
+ *
+ * volume up 的 code 特意改成 KEY_POWER(116)：原厂的 KEY_VOLUMEUP(115)
+ * 会被 arch/arm/mach-rockchip/download.c 的 rockusb_download() 在
+ * board_late_init() 抢先消费，直接进 USB 下载模式，轮不到 rkweb。
+ */
+/ {
+	adc-keys {
+		compatible = "adc-keys";
+		io-channels = <&saradc 1>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <20>;
+
+		loader-key {
+			label = "loader";
+			linux,code = <116>;
+			press-threshold-microvolt = <17000>;
+		};
+
+		vol-down-key {
+			label = "volume down";
+			linux,code = <114>;
+			press-threshold-microvolt = <416488>;
+		};
+
+		menu-key {
+			label = "menu";
+			linux,code = <139>;
+			press-threshold-microvolt = <889488>;
+		};
+
+		back-key {
+			label = "back";
+			linux,code = <158>;
+			press-threshold-microvolt = <1234488>;
+		};
+	};
+};

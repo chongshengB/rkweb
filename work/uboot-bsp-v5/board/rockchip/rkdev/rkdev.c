@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * DC-A588 (RK3588) board support for the U-Boot web flasher.
+ *
+ * The board keeps the stock Rockchip boot flow ("boot_android") and adds a
+ * short interrupt window that drops into the built-in HTTP flasher.
+ */
+
+#include "rkweb.h"
+#include <common.h>
+#include <command.h>
+#include <console.h>
+#include <dm.h>
+#include <dm/uclass.h>
+#include <dm/ofnode.h>
+#include <asm/gpio.h>
+#include <power/regulator.h>
+#include <env.h>
+#include <part.h>
+#include <stdio.h>
+#include <stdio_dev.h>
+#include <linux/delay.h>
+#include <linux/string.h>
+#include <usb.h>
+#include <button.h>
+#include <dwc3-uboot.h>
+#include <rockusb.h>
+#include <asm/io.h>
+#include <linux/usb/phy.h>
+#include <linux/usb/phy-rockchip-usbdp.h>
+#include <linux/input.h>
+
+DECLARE_GLOBAL_DATA_PTR;
+
+#define RKDEV_WAIT_MS		3000
+#define RKDEV_BOOT_PART		"misc"
+#define RKDEV_BCB_CMD_RECOVERY	"boot-recovery"
+#define RKDEV_BCB_CMD_NORMAL	""
+
+#ifdef CONFIG_USB_DWC3
+#define CRU_BASE		0xfd7c0000
+#define CRU_SOFTRST_CON42	0x0aa8
+#define U3PHY_BASE		0xfed80000
+
+static struct dwc3_device dwc3_device_data = {
+	.maximum_speed = USB_SPEED_SUPER,
+	.base = 0xfc000000,
+	.dr_mode = USB_DR_MODE_PERIPHERAL,
+	.hsphy_mode = USBPHY_INTERFACE_MODE_UTMIW,
+	.index = 0,
+	.dis_u2_susphy_quirk = 1,
+	.dis_u1u2_quirk = 1,
+};
+
+#if defined(CONFIG_CMD_ROCKUSB)
+int rkusb_dev_bind_to_udc_data(struct udevice *dev)
+{
+	if (IS_ERR_OR_NULL(dev))
+		return -EINVAL;
+
+	dwc3_device_data.dev = dev;
+
+	return 0;
+}
+
+bool rkusb_usb3_capable(void)
+{
+	return true;
+}
+#endif
+
+static void usb_reset_otg_controller(void)
+{
+	writel(0x00100010, CRU_BASE + CRU_SOFTRST_CON42);
+	mdelay(1);
+	writel(0x00100000, CRU_BASE + CRU_SOFTRST_CON42);
+	mdelay(1);
+}
+
+int board_usb_init(int index, enum usb_init_type init)
+{
+	u32 ret = 0;
+
+	usb_reset_otg_controller();
+
+	ret = rockchip_u3phy_uboot_init(U3PHY_BASE);
+	if (ret) {
+		rkusb_force_to_usb2(true);
+		dwc3_device_data.maximum_speed = USB_SPEED_HIGH;
+	}
+
+	return dwc3_uboot_init(&dwc3_device_data);
+}
+
+int board_usb_cleanup(int index, enum usb_init_type init)
+{
+	dwc3_uboot_exit(index);
+	return 0;
+}
+#endif /* CONFIG_USB_DWC3 */
+
+/* ------------------------------------------------------------------ */
+/* Android bootloader control block (BCB) in the misc partition        */
+/* ------------------------------------------------------------------ */
+
+struct rkdev_bcb {
+	char command[32];
+	char status[32];
+	char recovery[768];
+	char stage[32];
+	char reserved[1184];
+};
+
+static int rkdev_bcb_write(const char *command)
+{
+	struct blk_desc *dev_desc;
+	struct disk_partition info;
+	struct rkdev_bcb *bcb;
+	int ret;
+
+	dev_desc = blk_get_dev("mmc", 0);
+	if (!dev_desc)
+		return -ENODEV;
+	if (part_get_info_by_name_strict(dev_desc, RKDEV_BOOT_PART, &info) < 0)
+		return -ENOENT;
+
+	bcb = malloc(sizeof(*bcb));
+	if (!bcb)
+		return -ENOMEM;
+	memset(bcb, 0, sizeof(*bcb));
+	strlcpy(bcb->command, command, sizeof(bcb->command));
+
+	ret = blk_dwrite(dev_desc, info.start, 4, bcb);
+	free(bcb);
+
+	return ret == 4 ? 0 : -EIO;
+}
+
+/* ------------------------------------------------------------------ */
+/* boot menu                                                           */
+/* ------------------------------------------------------------------ */
+
+#define RKDEV_KEY_NONE		0
+#define RKDEV_KEY_WEB		1
+#define RKDEV_KEY_RECOVERY	2
+
+static int rkdev_poll_key(void)
+{
+	const char *want = env_get("rkweb_boot");
+	struct stdio_dev *ksdev = NULL;
+	ulong start;
+	int c;
+
+	/* 设置页里选了「重启后进网页刷机」：不等 3 秒，直接进去 */
+	if (want && !strcmp(want, "web")) {
+		printf("rkweb: rkweb_boot=web（电源页「重启到网页刷机」），直接进网页刷机\n");
+		/* 一次性：进来就清掉，下次重启照常启动 Android */
+		env_set("rkweb_boot", "android");
+		env_save();
+		return RKDEV_KEY_WEB;
+	}
+
+#ifdef CONFIG_BUTTON
+	/* adc-keys 节点在 telpo dts 里，把 button 设备先 probe 出来 */
+	uclass_probe_all(UCLASS_BUTTON);
+#endif
+
+#ifdef CONFIG_USB_KEYBOARD
+	/*
+	 * 先把键盘枚举出来，再开始等键。usb_kbd 只有注册成 stdio 之后
+	 * tstc() 才读得到，如果放在等键窗口里枚举，前面的按键全白按。
+	 * 默认做一次，可用 rkweb_usbkb=0 关掉，省 1～2 秒开机时间。
+	 */
+	{
+		const char *uk = env_get("rkweb_usbkb");
+
+		if (!uk || *uk != '0') {
+			bool kbd;
+
+			printf("rkweb: 正在扫描输入设备...\n");
+			run_command("usb start", 0);
+			ksdev = stdio_get_by_name("usbkbd");
+			kbd = (ksdev != NULL);
+			printf("rkweb: USB 键盘 %s\n",
+			       kbd ? "已就绪" : "未检测到");
+
+			/*
+			 * 大屏走 U-Boot 的 8x16 ASCII 点阵，没有中文字库，
+			 * 所以屏上是英文；串口那份保留中文。
+			 */
+			rkweb_fb_init();
+			if (kbd)
+				rkweb_fb_show("USB KEYBOARD READY",
+					      "Press and hold any key",
+					      "to enter the web flasher",
+					      "");
+			else
+				rkweb_fb_show("NO USB KEYBOARD FOUND",
+					      "Plug a USB keyboard and power cycle,",
+					      "or press any key on the serial console",
+					      "");
+		}
+	}
+#endif
+
+	/* 枚举已经做完，等键窗口从现在开始 */
+	printf("rkweb: any key or loader key -> web flasher (%d ms)\n",
+	       RKDEV_WAIT_MS);
+	start = get_timer(0);
+
+	while (get_timer(start) < RKDEV_WAIT_MS) {
+#ifdef CONFIG_BUTTON
+		/*
+		 * 板上的 volume-up 在 dts 里被改成 KEY_POWER(116)，
+		 * 避开 rockusb_download() 对 KEY_VOLUMEUP 的抢占。
+		 */
+		if (button_is_on(KEY_POWER)) {
+			const char *km = env_get("rkweb_key_mode");
+
+			printf("rkweb: loader key pressed (mode=%s)\n",
+			       km ? km : "web");
+			if (km && !strcmp(km, "rom")) {
+				printf("rkweb: -> bootrom (maskrom) download\n");
+				run_command("rbrom", 0);
+			}
+#ifdef CONFIG_CMD_ROCKUSB
+			if (km && !strcmp(km, "loader")) {
+				printf("rkweb: -> rockusb loader mode\n");
+				run_command("rockusb 0 mmc 0", 0);
+			}
+#endif
+			return RKDEV_KEY_WEB;
+		}
+#endif
+		/*
+		 * usb_kbd 虽然注册进 stdio，但只有 assign 到 stdin 的设备才
+		 * 会被 tstc() 遍历；stdin 是 serial 时它永远轮不到。这里直接
+		 * 调它自己的 tstc/getc。
+		 */
+		if (ksdev && ksdev->tstc(ksdev)) {
+			ksdev->getc(ksdev);
+			printf("rkweb: usb keyboard key -> web flasher\n");
+			return RKDEV_KEY_WEB;
+		}
+		if (!tstc()) {
+			udelay(20000);
+			continue;
+		}
+		c = getchar();
+		return RKDEV_KEY_WEB;
+	}
+
+	/* 没按键：把"正在扫描"的提示换掉，别让人以为还卡在这里 */
+	rkweb_fb_show("BOOTING",
+		      "No key pressed, continue boot ...", "", "");
+
+	return RKDEV_KEY_NONE;
+}
+
+
+/* 设置项：所有引导都失败时是否回到 web 刷机界面，默认打开 */
+static bool rkweb_boot_fallback(void)
+{
+	const char *v = env_get("rkweb_boot_fallback");
+
+	return !v || *v != '0';
+}
+
+bool rkand_has_android(struct blk_desc *desc);
+
+/* ------------------------------------------------------------------ */
+/* boot order                                                          */
+/*                                                                     */
+/* 顺序表存在 env rkweb_order 里，逗号分隔，元素是接口类名（mmc / usb / */
+/* nvme / scsi）或具体设备（mmc1、usb0）。按表逐个尝试，命中就启动，      */
+/* 试不通再看下一个，全都不行才走兜底（web 刷机 或 命令行）。            */
+/* ------------------------------------------------------------------ */
+
+struct rkdev_cls {
+	const char *name;
+	enum uclass_id cls;
+	const char *probe;
+};
+
+static const struct rkdev_cls rkdev_cls_tab[] = {
+	{ "mmc",  UCLASS_MMC,  NULL },
+	{ "usb",  UCLASS_USB,  "usb start" },
+	{ "nvme", UCLASS_NVME, "pci enum; nvme scan" },
+	{ "scsi", UCLASS_SCSI, "scsi scan" },
+};
+
+const char *const rkdev_boot_classes[] = { "mmc", "usb", "nvme", "scsi" };
+const int rkdev_boot_nclasses = ARRAY_SIZE(rkdev_boot_classes);
+
+/* "mmc" 命中整类，"mmc1" / "usb0" 只命中那一个设备 */
+static const struct rkdev_cls *rkdev_cls_find(const char *tok)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rkdev_cls_tab); i++) {
+		const struct rkdev_cls *c = &rkdev_cls_tab[i];
+		size_t n = strlen(c->name);
+
+		if (strncmp(tok, c->name, n))
+			continue;
+		if (!tok[n] || (tok[n + 1] == 0 && tok[n] >= '0' && tok[n] <= '9'))
+			return c;
+	}
+	return NULL;
+}
+
+/*
+ * 从一个块设备启动：安卓盘走 rkandroid（含 BCB 与 TEE/AVB 处理），
+ * 其它盘先让镜像自带的 boot.scr / extlinux 跑，eMMC 上再兜底内置加载器。
+ */
+static void rkdev_boot_dev(struct blk_desc *desc, const char *id)
+{
+	bool mmc0 = (desc->uclass_id == UCLASS_MMC && desc->devnum == 0);
+	char cmd[48];
+
+	/*
+	 * 交棒之前先把 rkweb 自己点起来的大屏关掉。
+	 *
+	 * 我们只把 HDMI 点到"能画字"，VOP2 的 dclk 和 HDMI PHY 的 PLL 都
+	 * 留在半开状态；内核 vop2/dw-hdmi-qp 重新初始化时读寄存器直接被
+	 * 总线打回 SError（Asynchronous SError Interrupt @ regmap_mmio_read32le
+	 * <- vop2_initial），表现为黑屏 + panic。关干净再走。
+	 */
+	rkweb_fb_off();
+
+	if (mmc0 && rkand_disk_is_android()) {
+		rkdev_bcb_write(RKDEV_BCB_CMD_NORMAL);
+		printf("rkweb: booting Android from %s\n", id);
+		run_command("rkandroid autoboot", 0);
+		printf("rkweb: Android boot on %s returned\n", id);
+		rkweb_fb_init();
+		rkweb_fb_show("BOOT FAILED", "Android did not start", id, "");
+		return;
+	}
+
+	printf("rkweb: scanning %s for Linux boot files\n", id);
+	snprintf(cmd, sizeof(cmd), "bootflow scan -bG %s", id);
+	run_command(cmd, 0);
+	printf("rkweb: %s bootflow returned\n", id);
+
+	if (mmc0) {
+		puts("rkweb: bootflow 没起来，改用内置加载器\n");
+		if (!rkand_boot_linux()) {
+			puts("rkweb: 内核已接管（不应返回）\n");
+			for (;;)
+				mdelay(1000);
+		}
+		puts("rkweb: 内置加载器也没起来\n");
+	}
+
+	/* 走到这里说明没起来，把大屏重新点起来好让人看见 */
+	rkweb_fb_init();
+	rkweb_fb_show("BOOT FAILED", "nothing bootable", id, "");
+}
+
+/* 按类枚举 blk 设备；want 非空时只试那一个 devnum 对应的 id */
+static void rkdev_boot_class(const struct rkdev_cls *c, const char *want)
+{
+	struct udevice *dev;
+
+	if (c->probe)
+		run_command(c->probe, 0);
+
+	uclass_first_device(UCLASS_BLK, &dev);
+	while (dev) {
+		struct blk_desc *desc = dev_get_uclass_plat(dev);
+
+		if (desc && desc->uclass_id == c->cls && desc->lba &&
+		    !desc->hwpart) {
+			char id[RKWEB_ID_LEN];
+
+			snprintf(id, sizeof(id), "%s%d", c->name, desc->devnum);
+			if (!want || !strcmp(id, want))
+				rkdev_boot_dev(desc, id);
+		}
+		uclass_next_device(&dev);
+	}
+}
+
+static void rkdev_boot_flow(void)
+{
+	const char *env = env_get("rkweb_order");
+	char list[64], *tok, *p;
+
+	snprintf(list, sizeof(list), "%s",
+		 (env && *env) ? env : "mmc,usb,nvme,scsi");
+	printf("rkweb: boot order %s\n", list);
+
+	for (tok = list; tok && *tok; tok = p) {
+		const struct rkdev_cls *c;
+
+		p = strchr(tok, ',');
+		if (p)
+			*p++ = 0;
+		else
+			p = tok + strlen(tok);
+
+		c = rkdev_cls_find(tok);
+		if (!c) {
+			printf("rkweb: 启动顺序里的 \"%s\" 不认识，跳过\n", tok);
+			continue;
+		}
+		rkdev_boot_class(c, strlen(tok) > strlen(c->name) ? tok : NULL);
+	}
+}
+
+/* 网页「直接启动」：只试指定的这一个目标，失败就退回刷机界面 */
+void rkdev_boot_target(const char *id)
+{
+	const struct rkdev_cls *c = rkdev_cls_find(id);
+	struct blk_desc *desc;
+	int idx;
+
+	if (!c) {
+		printf("rkweb: boot target %s: 不认识的接口\n", id);
+		return;
+	}
+	idx = rkweb_target_index(id);
+	desc = rkweb_target_desc(idx);
+	if (!desc) {
+		printf("rkweb: boot target %s: 设备不在列表里\n", id);
+		return;
+	}
+	printf("rkweb: boot %s on request\n", id);
+	rkdev_boot_dev(desc, id);
+}
+
+/* 设置页：开机直接进网页刷机 */
+static bool rkdev_auto_web(void)
+{
+	const char *v = env_get("rkweb_auto");
+
+	/*
+	 * 只有显式 rkweb_auto=1 才直接进网页刷机；
+	 * env 掉失 / 全新板默认走启动流程，系统起不来会 fallback 回刷机页。
+	 */
+	return v && *v == '1';
+}
+
+static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
+			char *const argv[])
+{
+	int key;
+
+	/* 设置页勾了「开机直接进网页刷机」：不等按键，也不先启动系统 */
+	if (rkdev_auto_web()) {
+		printf("rkweb: rkweb_auto=1，开机直接进网页刷机\n");
+		key = RKDEV_KEY_WEB;
+	} else {
+		key = rkdev_poll_key();
+	}
+
+	if (key == RKDEV_KEY_WEB) {
+		printf("rkweb: entering web flasher\n");
+		run_command("rkweb", 0);
+		printf("rkweb: leaving web flasher\n");
+	}
+
+	/* 按 env rkweb_order 的顺序逐个试，成功就交棒，不返回 */
+	rkdev_boot_flow();
+	puts("rkweb: no bootable system on any device in the boot order\n");
+
+	if (!rkweb_boot_fallback())
+		return CMD_RET_FAILURE;
+
+	/*
+	 * Android 和 Linux 都没起来：回到 web 刷机服务，直到用户断电或刷完重启。
+	 * rkweb 命令退出后再进一次，避免直接掉到命令行提示符。
+	 */
+	for (;;) {
+		printf("rkweb: all boot paths failed, entering web flasher\n");
+		run_command("rkweb", 0);
+		printf("rkweb: web flasher exited, restarting it\n");
+		mdelay(500);
+	}
+}
+
+U_BOOT_CMD(rkdevboot, 1, 0, do_rkdevboot,
+	   "boot eMMC Android (rkandroid) or Linux, any key for web flasher",
+	   "\n"
+	   "    waits 3s: any key enters 'rkweb'\n"
+	   "    otherwise boots eMMC using Android partitions or Linux boot files\n");
+
+/* ------------------------------------------------------------------ */
+/* USB VBUS (5V rails switched by GPIO1_A4 / GPIO1_A1)                */
+/* ------------------------------------------------------------------ */
+/*
+ * The three USB rails are bound as regulator-fixed in the DTS, but U-Boot
+ * may fail to bind them ("regulator-name has nonunique value"), and the
+ * inno-usb2 phy then gets no vbus supply, so the ports stay unpowered and
+ * no USB stick is ever enumerated. Drive them here explicitly; this runs
+ * after all DM scanning, so both the regulator and the raw GPIO path work.
+ */
+static void rkweb_usb_vbus_on(const char *path)
+{
+	struct udevice *dev;
+	struct gpio_desc gpio;
+	ofnode node;
+	int ret;
+
+	node = ofnode_path(path);
+	if (!ofnode_valid(node))
+		return;		/* 别的板子没有这一路，静默跳过 */
+
+	if (!uclass_get_device_by_ofnode(UCLASS_REGULATOR, node, &dev))
+		printf("rkweb: usb vbus %s: regulator enable ret %d\n", path,
+		       regulator_set_enable(dev, true));
+
+	/*
+	 * 不管 regulator 那一步结果如何，都把 GPIO 直接再拉一遍：
+	 * regulator-fixed 认为 always-on 已经使能时不会重写引脚，
+	 * 而引脚如果没被 mux 成 GPIO，量出来就是没有 5V。
+	 */
+
+	ret = gpio_request_by_name_nodev(node, "gpio", 0, &gpio,
+					 GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+	if (ret) {
+		printf("rkweb: usb vbus %s: gpio request ret %d\n", path, ret);
+		return;
+	}
+
+	dm_gpio_set_value(&gpio, 1);
+	printf("rkweb: usb vbus %s: gpio%d -> %d\n", path,
+	       gpio.offset, dm_gpio_get_value(&gpio));
+}
+
+static const char *const rkweb_vbus_paths[] = {
+	"/vcc5v0-usb30",	/* DC-A588: USB3 OTG 口 */
+	"/vcc5v0-usb30-host",	/* DC-A588: USB3 host 口 */
+	"/vcc5v0-host",		/* Toybrick X10: 所有 USB host 口 */
+	"/vbus5v0-typec",	/* Toybrick X10: Type-C 口 */
+};
+
+void rkweb_usb_vbus_refresh(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rkweb_vbus_paths); i++)
+		rkweb_usb_vbus_on(rkweb_vbus_paths[i]);
+}
+
+/*
+ * CONFIG_USB_KEYBOARD 会把默认 preboot 定成 "usb start"（boot/Kconfig 里
+ * default "usb start" if USB_KEYBOARD），于是 autoboot 之前就会先枚举一遍
+ * USB —— 这一遍和 rkweb 的「开机需要外接键盘」无关，开关设在
+ * rkweb_usbkb 上管不到它，表现就是关掉选项后进 rkweb 前还在扫 usb。
+ * 这里按设置把 preboot 对齐：关键盘就不预扫，开键盘才保留。
+ */
+static void rkweb_preboot_tune(void)
+{
+	const char *uk = env_get("rkweb_usbkb");
+	const char *pb = env_get("preboot");
+	bool off = (uk && *uk == '0');
+
+	if (!pb)
+		pb = "";
+
+	if (off && !strcmp(pb, "usb start")) {
+		env_set("preboot", "");
+		printf("rkweb: usbkb=0，preboot 去掉 usb start，进 rkweb 前不枚举 USB\n");
+	} else if (!off && !*pb) {
+		env_set("preboot", "usb start");
+		printf("rkweb: usbkb=1，preboot 补回 usb start\n");
+	}
+}
+
+int rk_board_late_init(void)
+{
+	rkweb_usb_vbus_refresh();
+	rkweb_preboot_tune();
+	return 0;
+}

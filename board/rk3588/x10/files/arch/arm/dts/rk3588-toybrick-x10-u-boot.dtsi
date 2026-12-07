@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Toybrick RK3588 X10 U-Boot glue: pulls in the Rockchip U-Boot dtsi (which
+ * brings rk3588-base.dtsi) and sets the SPL boot order. Peripheral overrides
+ * are in rk3588-toybrick-x10-over.dtsi, appended after this file.
+ */
+
+#include "rk3588-u-boot.dtsi"
+
+/ {
+	chosen {
+		u-boot,spl-boot-order = "same-as-spl", &sdhci, &sdmmc;
+	};
+};
+
+/* 这个构建不带 BL32: 别把 optee 节点带出去，否则会按 TEE 去调 SMC */
+&{/firmware} {
+	/delete-node/ optee;
+};

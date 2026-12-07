@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * DC-A588 U-Boot glue: pulls in the Rockchip U-Boot dtsi (which brings
+ * rk3588-base.dtsi) and sets the SPL boot order. All peripheral overrides are
+ * in rk3588-dc-a588-over.dtsi, which the build appends after this file.
+ */
+
+#include "rk3588-u-boot.dtsi"
+
+/ {
+	chosen {
+		u-boot,spl-boot-order = "same-as-spl", &sdmmc, &sdhci;
+	};
+};
+
+/* 这个构建不带 BL32: 别把 optee 节点带给内核/自身，否则会按 TEE 去调 SMC */
+&{/firmware} {
+	/delete-node/ optee;
+};

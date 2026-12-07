@@ -1,0 +1,12 @@
+if TARGET_RKDEV
+
+config SYS_BOARD
+	default "rkdev"
+
+config SYS_VENDOR
+	default "rockchip"
+
+config SYS_CONFIG_NAME
+	default "rkdev"
+
+endif

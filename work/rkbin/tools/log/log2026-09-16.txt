@@ -1,0 +1,20 @@
+00:55:21 	Upgrade Tool v1.54
+
+00:55:21 	Current process in /opt/rockchip-android15.0-sdk-release/rkbin/tools
+00:55:21 	Using /opt/rockchip-android15.0-sdk-release/rkbin/tools/config.ini
+00:55:21 	Error:libusb_init failed,err=-99
+00:55:24 	Upgrade Tool v1.54
+
+00:55:24 	Current process in /opt/rockchip-android15.0-sdk-release/rkbin/tools
+00:55:24 	Using /opt/rockchip-android15.0-sdk-release/rkbin/tools/config.ini
+00:55:24 	Error:libusb_init failed,err=-99
+00:55:24 	Upgrade Tool v1.54
+
+00:55:24 	Current process in /opt/rockchip-android15.0-sdk-release/rkbin/tools
+00:55:24 	Using /opt/rockchip-android15.0-sdk-release/rkbin/tools/config.ini
+00:55:24 	Error:libusb_init failed,err=-99
+00:55:57 	Upgrade Tool v1.54
+
+00:55:57 	Current process in /opt/rockchip-android15.0-sdk-release/rkbin/tools
+00:55:57 	Using /opt/rockchip-android15.0-sdk-release/rkbin/tools/config.ini
+00:55:57 	Error:libusb_init failed,err=-99

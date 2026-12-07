@@ -1,0 +1,1608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>U-Boot Web 刷机</title>
+<style>
+:root{
+  --bg:#f4f5f7; --card:#ffffff; --line:#dfe3e8; --fg:#16181d; --dim:#5f6673;
+  --acc:#2563eb; --ok:#15803d; --warn:#b45309; --err:#b91c1c; --input:#ffffff;
+}
+*{box-sizing:border-box}
+html,body{background:var(--bg)}
+body{margin:0;color:var(--fg);font:14px/1.55 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Microsoft YaHei",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:26px 18px 56px}
+h1{font-size:20px;margin:0 0 4px;font-weight:650;color:#111}
+.sub{color:var(--dim);font-size:12.5px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:14px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.row{display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end}
+.field{flex:1 1 220px;min-width:170px}
+label{display:block;font-size:12.5px;color:var(--dim);margin-bottom:6px;font-weight:500}
+select,input[type=text]{
+  width:100%;padding:9px 11px;background:var(--input);border:1px solid #cbd2dc;border-radius:8px;
+  color:var(--fg);font-family:inherit;font-size:13.5px;appearance:auto;
+}
+select:focus,input[type=text]:focus{outline:2px solid rgba(37,99,235,.25);border-color:var(--acc)}
+select option{background:#ffffff;color:#16181d}
+input[type=file]{width:100%;padding:9px;background:#fff;border:1px dashed #c3cad4;border-radius:8px;color:var(--dim);font-size:12.5px}
+.chk{display:flex;align-items:flex-start;gap:8px;font-size:13.5px;color:var(--fg);margin-top:12px}
+.chk input{width:16px;height:16px;margin-top:3px;accent-color:var(--acc);flex:none}
+.chk label{margin:0;color:#16181d;font-size:13.5px;line-height:1.5}
+button{padding:10px 20px;border-radius:9px;border:1px solid transparent;background:var(--acc);color:#fff;font-size:13.5px;font-weight:600;cursor:pointer}
+button:hover{filter:brightness(1.06)}
+button:disabled{opacity:.45;cursor:not-allowed;filter:none}
+button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
+.bar{height:9px;background:#eef1f5;border-radius:99px;overflow:hidden;margin:8px 0 4px;border:1px solid #e4e8ee}
+.bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#2563eb,#38bdf8);transition:width .2s}
+.bar.done>i{background:#16a34a}
+.meta{display:flex;justify-content:space-between;font-size:12.5px;color:var(--dim)}
+.skip{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--warn);word-break:break-all;line-height:1.7}
+.log{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:#3f4652;white-space:pre-wrap;max-height:180px;overflow:auto;margin-top:12px;background:#f8fafc;border:1px solid #e6eaf0;border-radius:8px;padding:10px}
+.log:empty{display:none}
+.err{color:var(--err)}
+.tag{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11.5px;border:1px solid #d7dce3;color:var(--dim);margin-left:8px;background:#fff}
+.tag.self{color:var(--acc);border-color:#bfd3fb;background:#eff6ff}
+.tag.on{color:var(--ok);border-color:#bbf7d0;background:#f0fdf4}
+.parts{margin-top:12px;border:1px solid #e6eaf0;border-radius:8px;overflow:hidden;display:none}
+.parts.show{display:block}
+.parts table{width:100%;border-collapse:collapse;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px}
+.parts th{background:#f8fafc;color:var(--dim);font-weight:600;text-align:left;padding:6px 10px;border-bottom:1px solid #eef1f5}
+.parts td{padding:5px 10px;border-bottom:1px solid #f2f5f9;color:#3f4652}
+.parts tr:last-child td{border-bottom:0}
+.parts tbody tr{cursor:pointer}
+.parts tr.sel td{background:#eff6ff}
+.parts .nm{color:#16181d;font-weight:600}
+.parts tr.dim td{color:#a8b0ba}
+.parts tr.dim .nm{color:#8f97a1}
+.hint{font-size:12.5px;color:var(--dim);margin-top:10px}
+.tabs{display:flex;gap:4px;margin:0 0 14px;border-bottom:1px solid var(--line)}
+.tab{padding:9px 16px;border:0;border-bottom:2px solid transparent;background:none;color:var(--dim);
+  font-size:13.5px;font-weight:600;cursor:pointer;border-radius:0}
+.tab:hover{color:var(--fg);filter:none}
+.tab.active{color:var(--acc);border-bottom-color:var(--acc)}
+.tab.active:hover{filter:none}
+
+.foot{margin-top:24px;padding-top:14px;border-top:1px solid var(--line);color:var(--dim);font-size:12px;text-align:center;line-height:1.9}
+.foot code{font-family:ui-monospace,Menlo,Consolas,monospace;background:#eef1f5;border-radius:4px;padding:1px 5px}</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span id="brand">rkweb</span> · U-Boot Web 刷机</h1>
+  <div class="sub" id="board">正在读取板卡信息…</div>
+  <div class="hint" id="devinfo" style="margin:-10px 0 14px"></div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="flash">刷机</button>
+    <button class="tab" data-tab="parts">单刷分区</button>
+    <button class="tab" data-tab="power">电源</button>
+    <button class="tab" data-tab="settings">设置</button>
+    <button class="tab" data-tab="boot">启动</button>
+  </div>
+
+  <div id="pane-flash">
+
+  <div class="card">
+    <div class="row">
+      <div class="field" style="flex:2 1 280px">
+        <label>目标设备</label>
+        <select id="target"></select>
+      </div>
+      <div class="field" style="flex:0 0 auto">
+        <label>&nbsp;</label>
+        <button id="rescan" class="ghost" style="white-space:nowrap">重新扫描设备</button>
+      </div>
+      <div class="field" style="flex:1 1 160px">
+        <label>写入偏移（十六进制）</label>
+        <input type="text" id="offset" value="0">
+      </div>
+    </div>
+    <div class="skip" id="skip" style="margin-top:12px"></div>
+    <div class="chk" id="preservewrap"><input type="checkbox" id="preserve"><label for="preserve">跳过受保护区域（勾上才保留当前 U-Boot 与环境，默认整段照写）</label></div>
+    <div class="chk"><input type="checkbox" id="verify"><label for="verify">写入后回读校验（慢一倍，建议首次刷机打开）</label></div>
+  </div>
+
+  <div class="card">
+    <label>固件文件</label>
+    <input type="file" id="file">
+    <div class="parts" id="parts"></div>
+    <div class="chk" id="keepwrap" style="display:none">
+      <input type="checkbox" id="keepuboot" checked>
+      <label for="keepuboot">保留当前 U-Boot，不写镜像自带的引导器区（<span id="keeprange" class="skip"></span>）</label>    </div>
+    <div class="hint" id="imghint"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap">
+      <button id="go">开始刷写</button>
+      <button id="abort" class="ghost" disabled>中止</button>
+      <span id="state" class="sub" style="margin:0"></span>
+    </div>
+    <div class="bar" id="upbar"><i></i></div>
+    <div class="meta"><span>上传</span><span id="uptext">0%</span></div>
+    <div class="bar" id="wrbar"><i></i></div>
+    <div class="meta"><span>写入</span><span id="wrtext">等待</span></div>
+    <div class="log" id="log"></div>
+  </div>
+  </div><!-- /pane-flash -->
+
+  <div id="pane-parts" hidden>
+    <div class="card">
+      <div class="row">
+        <div class="field" style="flex:2 1 320px">
+          <label>目标设备</label>
+          <select id="ptarget"></select>
+        </div>
+        <div class="field" style="flex:1 1 150px">
+          <label>&nbsp;</label>
+          <button id="preload" class="ghost" style="width:100%">读取分区表</button>
+        </div>
+        <div class="field" style="flex:0 0 auto">
+          <label>&nbsp;</label>
+          <button id="prescan" class="ghost" style="white-space:nowrap">重新扫描设备</button>
+        </div>
+      </div>
+      <div class="hint" id="pinfo" style="margin-top:12px">从设备上读出 GPT，点一行选中要写的分区。</div>
+      <div class="parts" id="ptable">
+        <table>
+          <thead><tr><th>#</th><th>分区名</th><th>起始</th><th>大小</th></tr></thead>
+          <tbody id="ptb"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <label>分区固件文件</label>
+      <input type="file" id="pfile">
+      <div class="hint" id="phint">选中分区后选择文件，文件大小不能超过分区容量。</div>
+      <div class="chk"><input type="checkbox" id="pverify" checked><label for="pverify">写入后回读校验（分区一般不大，建议保持打开）</label></div>
+      <div style="display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap">
+        <button id="pgo" disabled>写入选中分区</button>
+        <button id="pabort" class="ghost" disabled>中止</button>
+        <span id="pstate" class="sub" style="margin:0"></span>
+      </div>
+      <div class="bar" id="pupbar"><i></i></div>
+      <div class="meta"><span>上传</span><span id="puptext">0%</span></div>
+      <div class="bar" id="pwrbar"><i></i></div>
+      <div class="meta"><span>写入</span><span id="pwrtext">等待</span></div>
+      <div class="log" id="plog"></div>
+    </div>
+  </div><!-- /pane-parts -->
+
+  <div id="pane-settings" hidden>
+    <div class="card">
+      <label>网络（下次开机生效）</label>
+      <div class="chk"><input type="radio" name="netmode" id="netDhcp" checked><label for="netDhcp">自动获取地址（DHCP）</label></div>
+      <div class="chk"><input type="radio" name="netmode" id="netStatic"><label for="netStatic">使用静态 IP</label></div>
+      <div id="staticbox" class="row" style="display:none;margin-top:10px">
+        <div class="field" style="flex:1 1 150px">
+          <label>IP 地址</label>
+          <input type="text" id="sip" value="192.168.1.1">
+        </div>
+        <div class="field" style="flex:1 1 150px">
+          <label>子网掩码</label>
+          <input type="text" id="smask" value="255.255.255.0">
+        </div>
+        <div class="field" style="flex:1 1 150px">
+          <label>网关（可空）</label>
+          <input type="text" id="sgw" value="">
+        </div>
+      </div>
+      <div class="hint" style="margin-top:6px">静态地址不在当前网段时，保存并重启后原地址会失效，需要用新地址或串口查看。</div>
+      <div style="display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap">
+        <button id="saveSet">保存设置</button>
+        <button id="saveSetReboot" class="ghost">保存并重启</button>
+        <span id="setstate" class="sub" style="margin:0"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="pane-boot" hidden>
+    <div class="card">
+      <label>开机行为</label>
+      <div class="chk">
+        <input type="checkbox" id="autoweb">
+        <label for="autoweb">开机直接进入网页刷机，不等按键也不启动系统<br>
+          <span class="hint" style="margin:0">串口敲 Ctrl+C 或在页面空闲超时后，仍会退出并按下面的启动顺序引导系统，不会被锁死。</span></label>
+      </div>
+      <div class="chk">
+        <input type="checkbox" id="scanmmc">
+        <label for="scanmmc">进入网页时只扫描 eMMC / TF 卡<br>
+          <span class="hint" style="margin:0">跳过 U 盘、NVMe、SATA 的枚举，进页面快很多；要刷这些设备时取消勾选，或点上方“重新扫描设备”当场全扫一遍。</span></label>
+      </div>
+      <div class="chk">
+        <input type="checkbox" id="usbkb" checked>
+        <label for="usbkb">需要外接键盘进入 web 刷机<br>
+          <span class="hint" style="margin:0">开机等键的 3 秒里先跑一次 usb start，插着的 USB 键盘按任意键就进网页。没有 loader 键的板子用这个；代价是多花 1～2 秒，U 盘也会顺带枚举出来。</span></label>
+      </div>
+      <div class="chk" style="margin-top:14px">
+        <input type="checkbox" id="fallback" checked>
+        <label for="fallback">所有引导都失败时，自动回到 web 刷机界面<br>
+          <span class="hint" style="margin:0">关闭后则停在 U-Boot 命令行（<code>=&gt;</code>）。Android 和 Linux 两条路都起不来才触发。</span></label>
+      </div>
+      <div class="field" style="margin-top:14px">
+        <label>板上 loader 键（音量+）按下时</label>
+        <select id="keymode">
+          <option value="web">进入网页刷机（默认）</option>
+          <option value="loader">进入 Loader 烧写模式（rockusb）</option>
+          <option value="rom">进入 MaskROM（BootROM 级）</option>
+        </select>
+      </div>
+      <div class="hint" style="margin-top:6px">选 Loader 后按键会让设备停在 rockusb 下载模式，RKDevTool 显示 Loader；MaskROM 连 U-Boot 都不加载，工具显示 MaskROM，用于救砖。不按键则照常按启动顺序引导。</div>
+      <div class="hint">这些项都写在板卡 eMMC 的 U-Boot 环境区，掉电保持；整包刷写会恢复默认。</div>
+    </div>
+
+    <div class="card">
+      <label>启动顺序</label>
+      <div class="hint" style="margin:0 0 12px">开机按此顺序逐个尝试：某一类存储上找到可启动的系统就从它启动，这一项没有可启动内容时自动试下一项。把 USB 放在第一位，每次开机都会先做一次 usb start，多花 1～2 秒。</div>
+      <div class="parts" id="ordertbl" style="display:block">
+        <table>
+          <thead><tr><th style="width:44px">#</th><th style="width:150px">接口</th><th>说明</th><th style="width:88px"></th></tr></thead>
+          <tbody id="ordertb"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <label>直接启动</label>
+      <div class="row">
+        <div class="field" style="flex:2 1 320px">
+          <label>目标存储</label>
+          <select id="btarget"></select>
+        </div>
+        <div class="field" style="flex:1 1 170px">
+          <label>&nbsp;</label>
+          <button id="bgo" style="width:100%">启动这个设备</button>
+        </div>
+      </div>
+      <div class="hint" id="bhint" style="margin-top:12px">从选中的存储直接引导它上面的系统：有安卓分区表就走安卓启动，否则先找镜像自带的 boot.scr / extlinux，eMMC 上再兜底内置加载器。不用重启，点完 1 秒后开始。</div>
+    </div>
+
+    <div style="display:flex;gap:10px;margin-top:16px;align-items:center;flex-wrap:wrap">
+      <button id="saveBoot">保存启动设置</button>
+      <span id="bootstate" class="sub" style="margin:0"></span>
+    </div>
+  </div>
+
+  <div id="pane-power" hidden>
+    <div class="card">
+      <label>电源控制</label>
+      <div class="hint" style="margin:0 0 14px">重启是软复位，板卡重新走一遍引导；关机走 PSCI SYSTEM_OFF，由 BL31 让 PMIC 掉电，需要手动上电才能再开机；重启到 Maskrom 会让 SoC 进入 BROM 下载模式，可用瑞芯微工具重新刷 loader 或整包。重启到网页刷机是重启后跳过 3 秒等待和 Android，直接回到本页（只生效一次）。</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button id="pwrReboot">重启设备</button>
+        <button id="pwrOff" class="ghost">关机</button>
+        <button id="pwrMaskrom" class="ghost">重启到 Maskrom</button>
+        <button id="pwrWeb" class="ghost">重启到网页刷机</button>
+      </div>
+      <div class="hint" id="pwrhint"></div>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span id="ftUboot">U-Boot —</span> · <span id="ftRkweb">rkweb —</span> · 作者：CAI
+  </div>
+</div>
+<script>
+'use strict';
+
+const $ = (s) => document.querySelector(s);
+const el = (id) => document.getElementById(id);
+
+let targets = [];
+let allowFull = false;
+let xhr = null;
+let poll = null;
+let imgInfo = null;
+
+const fmt = (n) => {
+  const u = ['B', 'KiB', 'MiB', 'GiB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+};
+const hex = (n) => '0x' + n.toString(16).toUpperCase();
+
+function log(msg) {
+  const box = el('log');
+  box.textContent += msg + '\n';
+  box.scrollTop = box.scrollHeight;
+}
+
+function setBar(id, pct, done) {
+  const bar = el(id);
+  bar.firstElementChild.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  bar.classList.toggle('done', !!done);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const text = await r.text();
+  try { return JSON.parse(text); } catch (e) { return { error: r.status, message: text }; }
+}
+
+/* ---------- 镜像 GPT 解析 ---------- */
+
+const u64 = (dv, off) => Number(dv.getBigUint64(off, true));
+
+const TYPE_NAMES = {
+  'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7': 'data',
+  '0fc63daf-8483-4772-8e79-3d69d8477de4': 'linux',
+  '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f': 'swap',
+  'c12a7328-f81f-11d2-ba4b-00a0c93ec93b': 'efi',
+  '21686148-6449-6e6f-744e-656564454649': 'bios',
+};
+
+function guidStr(b, off) {
+  const h = (i) => b[off + i].toString(16).padStart(2, '0');
+  return `${h(3)}${h(2)}${h(1)}${h(0)}-${h(5)}${h(4)}-${h(7)}${h(6)}-${h(8)}${h(9)}-${h(10)}${h(11)}${h(12)}${h(13)}${h(14)}${h(15)}`;
+}
+
+function utf16Name(b, off) {
+  let s = '';
+  for (let i = 0; i < 36; i++) {
+    const c = b[off + i * 2] | (b[off + i * 2 + 1] << 8);
+    if (!c) break;
+    s += String.fromCharCode(c);
+  }
+  return s;
+}
+
+const RKFW_PROTECT = ['bootloader', 'uboot', 'trust', 'security'];
+
+function ascii(b, off, n) {
+  let s = '';
+  for (let i = 0; i < n && off + i < b.length; i++) {
+    const c = b[off + i];
+    if (!c) break;
+    s += String.fromCharCode(c);
+  }
+  return s;
+}
+
+/* 逐字节转字符，遇到 \0 也不停（parameter.txt 带二进制前缀） */
+function latin1(b, off, n) {
+  let s = '';
+  const end = Math.min(b.length, off + n);
+  for (let i = off; i < end; i += 4096) {
+    s += String.fromCharCode.apply(null, b.subarray(i, Math.min(i + 4096, end)));
+  }
+  return s;
+}
+
+function parseMtdparts(text) {
+  const m = text.match(/mtdparts=[^:]*:([^\r\n]*)/);
+  if (!m) return null;
+  const map = {};
+  for (const seg of m[1].split(',')) {
+    /*
+     * size 一栏有两种写法：容量 0x40000，或裸 "-" 表示 grow 到盘尾。
+     * 原来用 /-?0x.../ 只认带 0x 的数，裸 "-" 整条匹配失败被 continue
+     * 掉，rootfs 就是这么从 pmap 里消失的（GPT 少一个分区、grow 也没了）。
+     */
+    const mm = seg.trim().match(/^([^@]*)@(0x[0-9a-fA-F]+)\(([^):]+)/);
+    if (!mm) continue;
+    const szRaw = mm[1].trim();
+    const grow = (!szRaw || szRaw === '-');
+    const sz = grow ? 0 : parseInt(szRaw, 16) * 512;
+    if (!grow && !Number.isFinite(sz)) continue;
+    map[mm[3]] = { off: parseInt(mm[2], 16) * 512, size: sz };
+  }
+  return map;
+}
+
+/* RK 打包固件：RKFW 头 + RKAF 目录 + package-file 清单 + parameter.txt 分区表 */
+async function analyzeRkfw(file, head) {
+  let rkaf = -1;
+  for (let i = 0x800; i + 4 <= head.length; i++) {
+    if (head[i] === 0x52 && head[i + 1] === 0x4B &&
+        head[i + 2] === 0x41 && head[i + 3] === 0x46) { rkaf = i; break; }
+  }
+  if (rkaf < 0) return null;
+
+  const dv = new DataView(head.buffer);
+  const names = [];
+  const pos = [];
+  const size = [];
+  const addr = [];
+
+  /*
+   * 两种 RKAF 目录布局，靠第一项名字探测：
+   *   新式（GB / 新版 Firefly 等）：header 0x8C，name@+0x00，filename@+0x20，
+   *     nand_size@+0x5C，pos@+0x60，nand_addr@+0x64，size@+0x6C，
+   *     名字与 pos 一一对应，空名字的段用 filename 兜底。
+   *   老式：header 0xEC，name@+0x10，pos@+0x00，size@+0x0C，
+   *     名字比 pos 落后一项。
+   */
+  const isNew = ascii(head, rkaf + 0x8C, 12).trim() === 'package-file';
+
+  if (isNew) {
+    for (let i = 0; i < 64; i++) {
+      const b = rkaf + 0x8C + i * 0x70;
+      if (b + 0x70 > head.length) break;
+      const nm = ascii(head, b, 32).trim();
+      const fn = ascii(head, b + 0x20, 60).trim();
+      if (!nm && !fn) break;
+      const p = dv.getUint32(b + 0x60, true);
+      const s = dv.getUint32(b + 0x6C, true);
+      if (!p || !s) break;
+      names.push(nm || fn.replace(/\.img$/i, '') || ('part' + i));
+      pos.push(p);
+      size.push(s);
+      const a = dv.getUint32(b + 0x64, true);
+      addr.push(a === 0xFFFFFFFF ? -1 : a);
+    }
+  } else {
+    for (let i = 0; i < 64; i++) {
+      const b = rkaf + 0xEC + i * 0x70;
+      if (b + 0x70 > head.length) break;
+      const nm = ascii(head, b + 0x10, 32).trim();
+      if (!nm) break;
+      names.push(nm);
+      pos.push(dv.getUint32(b, true));
+      size.push(dv.getUint32(b + 0x0C, true));
+      addr.push(-1);
+    }
+  }
+  if (!names.length) return null;
+
+  let starts, pnames, psizes, paddr;
+  if (isNew) {
+    /* 名字、pos、size、nand_addr 一一对应 */
+    starts = pos.slice();
+    pnames = names.slice();
+    psizes = size.slice();
+    paddr = addr.slice();
+  } else {
+    /*
+     * RKAF 目录里 pos[]/size[] 与名字错开一位：
+     *   pos[0]=0x800 是 package-file 清单，pos[1]=0x1000 才是 bootloader 数据，
+     *   size[i] 则正好是 pos[i] 那一段的长度。
+     * 所以第 i 段名字 = i==0 ? 'package-file' : names[i-1]，
+     * 最后一段（super）紧接在上一段末尾，长度到文件结尾。
+     */
+    starts = pos.slice();
+    starts.push(pos[pos.length - 1] + size[size.length - 1]);
+    pnames = ['package-file'].concat(names);
+    psizes = size.slice();
+    psizes.push(file.size - starts[starts.length - 1]);
+    paddr = [-1].concat(addr);
+  }
+
+  let pmap = {};
+  let parmText = '';
+  const pIdx = pnames.indexOf('parameter');
+  if (pIdx > 0) {
+    const s = rkaf + starts[pIdx];
+    const raw = new Uint8Array(await file.slice(s, s + 8192).arrayBuffer());
+    parmText = latin1(raw, 0, raw.length);
+    pmap = parseMtdparts(parmText) || {};
+  }
+
+  const parts = [];
+  for (let i = 0; i < pnames.length; i++) {
+    const nm = pnames[i];
+    const pm = pmap[nm];
+    let sz = psizes[i];
+    if (pm && pm.size) sz = Math.min(sz, pm.size);
+    if (sz <= 0) continue;
+
+    /*
+     * 新式目录自带目标 LBA（nand_addr，-1 表示不落盘），比按名字反查
+     * parameter 更可靠；老式仍按 parameter 的分区表推。
+     * bootloader 不占分区，RK 约定放 LBA64（32KiB）。
+     */
+    const dev = isNew
+      ? (paddr[i] > 0 ? paddr[i] * 512
+                      : (nm === 'bootloader' ? 0x8000 : null))
+      : (pm ? pm.off : (nm === 'bootloader' ? 0x8000 : null));
+    parts.push({
+      idx: i + 1,
+      name: nm,
+      fileOff: rkaf + starts[i],
+      size: sz,
+      devOff: dev,
+      write: dev !== null && nm !== 'package-file' && nm !== 'backup',
+    });
+  }
+
+  let sparseSuper = null;
+  const sup = parts.find((p) => p.name === 'super' && p.devOff !== null);
+  if (sup) {
+    const probe = new Uint8Array(await file.slice(sup.fileOff, sup.fileOff + 4).arrayBuffer());
+    if (new DataView(probe.buffer).getUint32(0, true) === 0xed26ff3a)
+      sparseSuper = { fileOff: sup.fileOff, devOff: sup.devOff, size: sup.size };
+  }
+
+  return { rkfw: true, size: file.size, rkaf, parts, model: 'RKAF', parmText, pmap, sparseSuper };
+}
+
+/*
+ * 把 parameter.txt 的分区表压成 U-Boot 认的一段：
+ * "name:start:size,name:start:size,..."，单位扇区、十六进制、不带 0x，
+ * size 用 "-" 表示吃掉剩余空间。U-Boot 拿它重写 GPT，这样换包
+ * （rk3588_u / rk3588_box 布局不同）也不会出现 GPT 与数据错位。
+ */
+function partsSpec(pmap) {
+  const out = [];
+  for (const [name, v] of Object.entries(pmap || {})) {
+    const st = (v.off / 512).toString(16);
+    const sz = v.size ? (v.size / 512).toString(16) : '-';
+    out.push(`${name}:${st}:${sz}`);
+  }
+  return out.join(',');
+}
+
+/*
+ * super.img 在 RK 包里是 Android sparse 格式，必须展开成 raw 才能写进分区。
+ * 这里不分配内存：把 raw 分段、fill 块、dont-care 块拼成 Blob，交给 XHR 流式发送。
+ */
+const SPARSE_MAGIC = 0xed26ff3a;
+
+/* 逐块走一遍 sparse 头：只读 12 字节块头，不碰数据 */
+async function* sparseChunks(file, start) {
+  const rd = async (off, len) =>
+    new Uint8Array(await file.slice(off, off + len).arrayBuffer());
+
+  const hdr = await rd(start, 28);
+  const dv = new DataView(hdr.buffer);
+  if (dv.getUint32(0, true) !== SPARSE_MAGIC) throw new Error('not a sparse image');
+
+  const fileHdrSz = dv.getUint16(8, true);
+  const chunkHdrSz = dv.getUint16(10, true);
+  const blk = dv.getUint32(12, true);
+  const raw = dv.getUint32(16, true) * blk;
+
+  let off = start + fileHdrSz;
+  let made = 0;
+
+  while (off + chunkHdrSz <= file.size && made < raw) {
+    const ch = await rd(off, chunkHdrSz);
+    const cdv = new DataView(ch.buffer);
+    const type = cdv.getUint16(0, true);
+    const chunkSz = cdv.getUint32(4, true);
+    const totalSz = cdv.getUint32(8, true);
+    const bytes = chunkSz * blk;
+
+    yield { type, dataOff: off + chunkHdrSz, bytes };
+
+    made += bytes;
+    if (!totalSz) break;
+    off += totalSz;
+  }
+
+  yield { type: 'end', raw, made };
+}
+
+/* 展开成 raw：raw 段直接引用原文件，fill 段用 1MiB 模式块平铺，dont-care 补零 */
+async function expandSparse(file, start) {
+  const parts = [file.slice(0, start)];
+  const fills = new Map();
+  let raw = 0;
+  let made = 0;
+
+  for await (const c of sparseChunks(file, start)) {
+    if (c.type === 'end') { raw = c.raw; made = c.made; break; }
+
+    if (c.type === 0xcac1) {
+      parts.push(file.slice(c.dataOff, c.dataOff + c.bytes));
+    } else if (c.type === 0xcac2) {
+      const p = new Uint8Array(await file.slice(c.dataOff, c.dataOff + 4).arrayBuffer());
+      const key = (p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)) >>> 0;
+      let unit = fills.get(key);
+      if (!unit) {
+        const n = 1024 * 1024;
+        const u = new Uint8Array(n);
+        const udv = new DataView(u.buffer);
+        for (let i = 0; i < n; i += 4) udv.setUint32(i, key, true);
+        unit = new Blob([u]);
+        fills.set(key, unit);
+      }
+      for (let left = c.bytes; left > 0;) {
+        const n = Math.min(unit.size, left);
+        parts.push(n === unit.size ? unit : unit.slice(0, n));
+        left -= n;
+      }
+    } else if (c.type === 0xcac3) {
+      const zero = new Blob([new Uint8Array(1024 * 1024)]);
+      for (let left = c.bytes; left > 0;) {
+        const n = Math.min(zero.size, left);
+        parts.push(n === zero.size ? zero : zero.slice(0, n));
+        left -= n;
+      }
+    }
+  }
+
+  return { blob: new Blob(parts), raw, made };
+}
+
+async function analyzeImage(file) {
+  const head = new Uint8Array(await file.slice(0, 1024 * 1024).arrayBuffer());
+  const dv = new DataView(head.buffer);
+  if (ascii(head, 0, 4) === 'RKFW') {
+    const rk = await analyzeRkfw(file, head);
+    if (rk) return rk;
+  }
+  const magic = String.fromCharCode(...head.slice(0x200, 0x208));
+  if (magic !== 'EFI PART') return { gpt: false, rkfw: false, size: file.size };
+
+  const entriesLba = u64(dv, 0x200 + 72);
+  const numEntries = dv.getUint32(0x200 + 80, true);
+  const entrySize = dv.getUint32(0x200 + 84, true);
+  const base = entriesLba * 512;
+  const parts = [];
+  const count = Math.min(numEntries, 128);
+
+  for (let i = 0; i < count; i++) {
+    const off = base + i * entrySize;
+    if (off + 128 > head.length) break;
+    if (head[off] === 0 && head[off + 1] === 0) continue;
+    const first = u64(dv, off + 32);
+    const last = u64(dv, off + 40);
+    if (!last) continue;
+    parts.push({
+      idx: i + 1,
+      name: utf16Name(head, off + 56) || '(未命名)',
+      first,
+      last,
+      type: TYPE_NAMES[guidStr(head, off)] || 'other',
+    });
+  }
+  return { gpt: true, size: file.size, parts };
+}
+
+function hintLine(info) {
+  const off = info.parts.filter((p) => p.sel === false);
+  if (!off.length) return info.hintBase || '';
+  const bytes = off.reduce((a, p) => a + (p.write ? p.size : (p.last - p.first + 1) * 512), 0);
+  return (info.hintBase || '') +
+    ` 已取消 ${off.length} 个分区（${fmt(bytes)}）不写。`;
+}
+
+function renderRkfw(info) {
+  const box = el('parts');
+  const kw = el('keepwrap');
+  const hint = el('imghint');
+  const pwrap = el('preservewrap');
+
+  const keep = el('keepuboot').checked;
+
+  const rows = info.parts.map((p, i) => {
+    const prot = RKFW_PROTECT.indexOf(p.name) >= 0;
+    const skipped = p.sel === false;
+    const dim = (p.write && !skipped) ? '' : ' class="dim"';
+    let act = '—';
+    if (p.write) act = skipped ? '跳过' : ((prot && keep) ? '跳过' : '写入');
+    const chk = p.write
+      ? `<input type="checkbox" class="pchk" data-i="${i}"${skipped ? '' : ' checked'}>`
+      : '';
+    return `<tr${dim}>
+      <td>${chk}</td>
+      <td>${p.idx}</td>
+      <td class="nm">${p.name}</td>
+      <td>${p.devOff === null ? '—' : hex(p.devOff)}</td>
+      <td>${fmt(p.size)}</td>
+      <td class="act">${act}</td>
+    </tr>`;
+  }).join('');
+
+  box.innerHTML = `<table>
+    <thead><tr><th>写</th><th>#</th><th>分区</th><th>设备偏移</th><th>大小</th><th>动作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6">目录为空</td></tr>'}</tbody>
+  </table>`;
+  box.classList.add('show');
+
+  el('keeprange').textContent = 'bootloader / uboot / trust（0x8000 – 0x1000000）';
+  kw.style.display = 'flex';
+  if (pwrap) pwrap.style.display = 'none';
+  el('offset').value = '0';
+  el('keepuboot').onchange = () => {
+    if (imgInfo && imgInfo.rkfw) renderRkfw(imgInfo);
+  };
+
+  const wsum = info.parts.filter((p) => p.write && p.sel !== false &&
+                                    !(keep && RKFW_PROTECT.indexOf(p.name) >= 0))
+    .reduce((a, p) => a + p.size, 0);
+
+  info.hintBase = `识别为 RK 打包固件（update.img，${info.parts.length} 项，` +
+    `按 parameter.txt 逐区写入，共 ${fmt(wsum)}）。` +
+    `package-file / parameter 只是元数据，没有对应分区，所以显示“—”` +
+    `“写”列取消勾选的分区不会写进设备。` +
+    (keep
+      ? '当前勾选“保留当前 U-Boot”：bootloader/uboot/trust 三段跳过，刷完还是这套网页刷机 U-Boot。'
+      : '当前不保留：bootloader/uboot/trust 会一起写进去，刷完重启就是这套安卓（网页刷机随之消失）。');
+  hint.textContent = hintLine(info);
+}
+
+function renderImage(info) {
+  const box = el('parts');
+  const kw = el('keepwrap');
+  const hint = el('imghint');
+  const pwrap = el('preservewrap');
+
+  if (info && info.rkfw) { renderRkfw(info); return; }
+
+  if (!info || !info.gpt) {
+    box.classList.remove('show');
+    box.innerHTML = '';
+    if (kw) kw.style.display = 'none';
+    if (pwrap) pwrap.style.display = '';
+    hint.textContent = info && info.size
+      ? `文件 ${fmt(info.size)}，未检测到 GPT 分区表（按普通固件处理）`
+      : '';
+    return;
+  }
+
+  const rows = info.parts.map((p, i) => {
+    const skipped = p.sel === false;
+    const chk = `<input type="checkbox" class="pchk" data-i="${i}"${skipped ? '' : ' checked'}>`;
+    return `<tr${skipped ? ' class="dim"' : ''}>
+      <td>${chk}</td>
+      <td>${p.idx}</td>
+      <td class="nm">${p.name}</td>
+      <td>${hex(p.first * 512)}</td>
+      <td>${fmt((p.last - p.first + 1) * 512)}</td>
+      <td>${p.type}</td>
+    </tr>`;
+  }).join('');
+
+  box.innerHTML = `<table>
+    <thead><tr><th>写</th><th>#</th><th>分区名</th><th>起始</th><th>大小</th><th>类型</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6">GPT 里没有分区</td></tr>'}</tbody>
+  </table>`;
+  box.classList.add('show');
+
+  const firstByte = info.parts.length ? info.parts[0].first * 512 : 0x1000000;
+  el('keeprange').textContent = `0x8000 – ${hex(firstByte)}`;
+  kw.style.display = 'flex';
+  if (pwrap) pwrap.style.display = 'none';
+  /* 保留与否只看 keepuboot：勾上就送 skip，取消就必须让 preserve 也关掉，
+     否则 U-Boot 会对 0x8000… 做读-改-写，镜像自带的引导器永远写不进去 */
+  el('preserve').checked = false;
+  el('keepuboot').checked = true;
+  el('keepuboot').onchange = () => {
+    el('preserve').checked = false;
+  };
+
+  info.hintBase = `检测到 GPT 整盘镜像（${info.parts.length} 个分区）。` +
+    `勾选上面这项就只写分区数据，跳过镜像自带的 idbloader/u-boot.itb，` +
+    `继续用当前这套 U-Boot 引导；取消勾选则整盘原样覆盖（会连当前运行的 U-Boot 一起写，刷完就是镜像自带的那套）。` +
+    `“写”列取消勾选的分区不会写进设备。`;
+  hint.textContent = hintLine(info);
+}
+
+function loadImage(file) {
+  imgInfo = null;
+  el('parts').classList.remove('show');
+  el('keepwrap').style.display = 'none';
+  /* 换镜像先回到「整段照写」，具体保留与否由下面按镜像类型重新决定 */
+  el('preserve').checked = false;
+  el('imghint').textContent = '正在解析镜像…';
+  analyzeImage(file).then((info) => {
+    imgInfo = info;
+    /* 换文件时给一次默认值：update.img 默认整包刷（引导器也写），
+       GPT 整盘镜像默认保留当前 U-Boot。之后由用户自己勾。 */
+    el('keepuboot').checked = true;
+    renderImage(info);
+  }).catch((e) => {
+    el('imghint').textContent = '镜像解析失败（' + e.message + '）';
+  });
+}
+
+function skipSpec(offset) {
+  if (!imgInfo || imgInfo.rkfw) return '';
+  if (!imgInfo.gpt) return '';
+
+  const regs = [];
+
+  /* 保留当前 U-Boot：image 自带的 idbloader/u-boot.itb 段不写 */
+  if (el('keepuboot').checked && offset === 0) {
+    const start = 0x8000;
+    const end = imgInfo.parts.length ? imgInfo.parts[0].first * 512 : 0x1000000;
+    if (end > start) regs.push([start, end - start]);
+  }
+
+  /* 用户取消勾选的分区 */
+  for (const [o, l] of uncheckedRanges(offset)) regs.push([o, l]);
+
+  return regs.map(([o, l]) => `${hex(o)}:${hex(l)}`).join(',');
+}
+
+/* update.img 的散列映射：文件偏移:长度:设备偏移 */
+function mapSpec(override) {
+  if (!imgInfo || !imgInfo.rkfw) return '';
+  const keep = el('keepuboot').checked;
+  const segs = [];
+
+  for (const p of imgInfo.parts) {
+    if (!p.write) continue;
+    if (p.sel === false) continue;
+    if (keep && RKFW_PROTECT.indexOf(p.name) >= 0) continue;
+    const size = override && override.name === p.name ? override.size : p.size;
+    segs.push(`${hex(p.fileOff)}:${hex(size)}:${hex(p.devOff)}`);
+  }
+  return segs.join(',');
+}
+
+/* [offset, offset+size) 是否整段落在设备的保护区里 */
+function fullyProtected(t, offset, size) {
+  const regs = (t.skip || []).slice().sort((a, b) => a[0] - b[0]);
+  let cur = offset;
+  const end = offset + size;
+
+  for (const [o, l] of regs) {
+    if (cur >= end) break;
+    if (o > cur) break;
+    cur = Math.max(cur, o + l);
+  }
+  return size > 0 && cur >= end;
+}
+
+/* [offset, offset+size) 区间里有哪几个镜像分区被取消勾选 */
+function uncheckedRanges(offset) {
+  if (!imgInfo || !imgInfo.gpt || imgInfo.rkfw) return [];
+  if (offset !== 0) return [];
+  return imgInfo.parts
+    .filter((p) => p.sel === false)
+    .map((p) => [p.first * 512, (p.last - p.first + 1) * 512]);
+}
+
+/* ---------- 设备与状态 ---------- */
+
+function currentTarget() {
+  return targets.find((t) => t.id === el('target').value) || null;
+}
+
+function renderSkip() {
+  const t = currentTarget();
+  if (!t) { el('skip').textContent = ''; return; }
+  if (!t.skip || !t.skip.length) {
+    el('skip').textContent = '该设备没有受保护区，整盘都会被写入';
+    return;
+  }
+  const parts = t.skip.map(([off, len]) => `${hex(off)}…${hex(off + len)} (${fmt(len)})`);
+  el('skip').textContent = (t.self ? '当前运行于此设备，将跳过：' : '将跳过：') + parts.join('  ');
+}
+
+function renderTargets(data) {
+  const sel = el('target');
+  const keep = sel.value;
+  sel.innerHTML = '';
+  targets = data.targets || [];
+  allowFull = !!data.allow_full;
+
+  targets.forEach((t) => {
+    const o = document.createElement('option');
+    o.value = t.id;
+    o.textContent = `${t.label}${t.self ? '  ← 当前设备' : ''}`;
+    sel.appendChild(o);
+  });
+
+  const self = targets.find((t) => t.self);
+  if (keep && targets.some((t) => t.id === keep)) sel.value = keep;
+  else if (self) sel.value = self.id;
+
+  const model = data.model || '未知设备';
+  const ram = Number(data.ram_mb) || 0;
+  const ramTxt = ram >= 1024 ? (ram / 1024).toFixed(ram % 1024 ? 1 : 0) + ' GB'
+                             : (ram ? ram + ' MB' : '未知');
+  document.title = model + ' · U-Boot Web 刷机';
+  if (el('brand')) el('brand').textContent = model;
+  el('devinfo').textContent = '设备型号 ' + model + ' · 内存 ' + ramTxt + (data.mac ? ' · MAC ' + data.mac : '');
+  if (el('ftUboot')) el('ftUboot').textContent = data.uboot || 'U-Boot —';
+  if (el('ftRkweb')) el('ftRkweb').textContent = 'rkweb ' + (data.version || '—');
+  el('board').innerHTML = `${data.ip || '?'} · rkweb ${data.version || ''} · ` +
+    `更新写入 ${allowFull ? '已允许' : '仅保留区模式'} · 共 ${targets.length} 个设备`;
+
+  if (!targets.length) {
+    el('board').innerHTML += ' · <span class="err">没有找到可写设备</span>';
+  }
+
+  /* 单刷分区页的同一份设备列表 */
+  const psel = el('ptarget');
+  if (psel) {
+    const keepP = psel.value;
+    psel.innerHTML = '';
+    targets.forEach((t) => {
+      const o = document.createElement('option');
+      o.value = t.id;
+      o.textContent = `${t.label}${t.self ? '  ← 当前设备' : ''}`;
+      psel.appendChild(o);
+    });
+    if (keepP && targets.some((t) => t.id === keepP)) psel.value = keepP;
+    else if (self) psel.value = self.id;
+  }
+
+  renderBootTargets();
+  renderSkip();
+}
+
+async function refresh() {
+  let res;
+  try {
+    res = await fetch('/api/targets', { cache: 'no-store' });
+  } catch (e) {
+    log('请求 /api/targets 失败：' + e.message);
+    return;
+  }
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    log('接口返回无法解析（HTTP ' + res.status + '，' + text.length + ' 字节）：');
+    log(text.slice(0, 400));
+    el('board').textContent = '读取设备失败，请把上面的日志发给我';
+    return;
+  }
+  if (!Array.isArray(data.targets)) {
+    log('接口缺少 targets 字段：' + text.slice(0, 400));
+    return;
+  }
+  renderTargets(data);
+}
+
+function startPolling() {
+  stopPolling();
+  poll = setInterval(async () => {
+    const s = await api('/api/status');
+    if (s.error) return;
+    el('wrtext').textContent =
+      `${s.percent}% · 已写 ${fmt(s.written)} · 跳过 ${fmt(s.skipped)} · ${fmt(s.kibps)}/s`;
+    setBar('wrbar', s.percent, s.percent >= 100 && !s.active);
+    if (s.err) log('设备端: ' + s.err);
+  }, 500);
+}
+
+function stopPolling() {
+  if (poll) { clearInterval(poll); poll = null; }
+}
+
+function busy(on) {
+  el('go').disabled = on;
+  el('abort').disabled = !on;
+  el('file').disabled = on;
+  el('target').disabled = on;
+  if (el('rescan')) el('rescan').disabled = on;
+}
+
+/* 重新扫描存储设备：插了 U 盘 / 卡不用重启，点一下就能出现在列表里 */
+let rescanning = false;
+
+async function rescanDevices(scope) {
+  if (rescanning) return;
+  rescanning = true;
+  const btns = [el('rescan'), el('prescan')].filter(Boolean);
+  btns.forEach((b) => { b.disabled = true; b.dataset.txt = b.textContent; b.textContent = '扫描中…'; });
+  const note = scope === 'parts' ? el('pinfo') : el('state');
+  const put = scope === 'parts' ? pLog : log;
+  if (note) note.textContent = '正在重新扫描存储设备…';
+
+  const r = await api('/api/rescan', { method: 'POST' });
+
+  rescanning = false;
+  btns.forEach((b) => { b.disabled = false; b.textContent = b.dataset.txt; });
+  if (r.error) {
+    if (note) note.textContent = '重新扫描失败：' + (r.message || r.error);
+    put('重新扫描失败：' + (r.message || r.error));
+    return;
+  }
+
+  renderTargets(r);
+  const ids = (r.targets || []).map((t) => t.id);
+  const txt = `已重新扫描：${ids.length} 个可写设备`;
+  if (note) note.textContent = txt;
+  put(txt + (ids.length ? '（' + ids.join(', ') + '）' : '（一个都没有，检查线缆或供电）'));
+}
+
+async function start() {
+  const file = el('file').files[0];
+  if (!file) { log('请先选择固件文件'); return; }
+  const t = currentTarget();
+  if (!t) { log('没有可用设备'); return; }
+
+  let offset = 0;
+  try {
+    const raw = el('offset').value.trim();
+    offset = raw ? parseInt(raw, raw.toLowerCase().startsWith('0x') ? 16 : 10) : 0;
+  } catch (e) { log('偏移格式不正确'); return; }
+
+  if (!imgInfo) { log('镜像还在解析，稍等一秒再点'); return; }
+
+  let blob = file;
+  let map = mapSpec();
+
+  if (imgInfo.rkfw && imgInfo.sparseSuper) {
+    el('state').textContent = '展开 super.img';
+    log('super.img 是 Android sparse 格式，正在展开为 raw…');
+    let sp;
+    try {
+      sp = await expandSparse(file, imgInfo.sparseSuper.fileOff);
+    } catch (e) {
+      log('sparse 解析失败：' + e.message);
+      el('state').textContent = '';
+      return;
+    }
+    blob = sp.blob;
+    map = mapSpec({ name: 'super', size: sp.raw });
+    log(`展开完成：${fmt(sp.raw)} raw（上传总量 ${fmt(blob.size)}）`);
+  }
+
+  const size = blob.size;
+  const skip = skipSpec(offset);
+  let preserve = el('preserve').checked ? 1 : 0;
+  if (skip || map) preserve = 1;
+
+  if (map) offset = 0;
+
+  el('log').textContent = '';
+
+  /* 整段都在保护区里时保留模式等于什么都不写，直接改成覆盖 */
+  if (!skip && !map && preserve && fullyProtected(t, offset, size)) {
+    preserve = 0;
+    log('写入范围整段落在保护区里（保留模式下等于不写），已自动切换成覆盖');
+  }
+
+  /* GPT 整盘镜像：没勾“保留当前 U-Boot”就一定整段覆盖，别让保留模式把引导器挡在外面 */
+  if (imgInfo && imgInfo.gpt && !skip && !map && preserve) {
+    preserve = 0;
+    log('已取消“保留当前 U-Boot”，按整段覆盖写入（含引导器区）');
+  }
+
+  /* 会写进当前 U-Boot 保护区、又没有保留勾选时，明确确认一次 */
+  const hitsLoader = (t.skip || []).some(([o, l]) => o < offset + size && offset < o + l);
+  const keepLoader = !!(imgInfo && imgInfo.gpt && el('keepuboot').checked && offset === 0);
+  if (!map && hitsLoader && !keepLoader && !preserve) {
+    if (!confirm('这次写入会连当前运行的 U-Boot 一起覆盖，板子将改由镜像自带的引导器启动。继续？')) return;
+  }
+
+  if (offset + size > t.bytes) { log(`文件超出设备容量（${fmt(t.bytes)}）`); return; }
+
+  const q = new URLSearchParams({
+    target: t.id, offset: String(offset), size: String(size),
+    preserve: String(preserve), verify: el('verify').checked ? '1' : '0',
+  });
+  if (skip) q.set('skip', skip);
+  if (map) q.set('map', map);
+
+  /* 整包里带着 parameter.txt 时，把布局交给 U-Boot 一起重写 GPT */
+  const pspec = imgInfo && imgInfo.pmap ? partsSpec(imgInfo.pmap) : '';
+  if (pspec) q.set('parts', pspec);
+
+  log(`开始刷写 ${file.name} → ${t.id} @ ${hex(offset)} (${fmt(size)})`);
+  if (skip) log(`保留区：${skip}`);
+  else if (!map && !preserve) log('整段覆盖：镜像自带的引导器会替换当前 U-Boot');
+  if (map) log(`散列写入 ${map.split(',').length} 段：${map}`);
+  const offParts = (!map && imgInfo && imgInfo.parts)
+    ? imgInfo.parts.filter((p) => p.sel === false) : [];
+  if (offParts.length) {
+    log('不写入这些分区：' + offParts.map((p) => p.name).join(', '));
+  }
+  busy(true);
+  setBar('upbar', 0); setBar('wrbar', 0);
+  el('wrtext').textContent = '等待数据…';
+  el('state').textContent = '上传中';
+
+  xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/flash?' + q.toString());
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.upload.onprogress = (e) => {
+    if (!e.lengthComputable) return;
+    const pct = e.loaded / e.total * 100;
+    setBar('upbar', pct, pct >= 100);
+    el('uptext').textContent = `${pct.toFixed(1)}% · ${fmt(e.loaded)} / ${fmt(e.total)}`;
+    el('state').textContent = pct >= 100 ? '收尾中' : '上传中';
+  };
+  xhr.onload = () => {
+    stopPolling();
+    busy(false);
+    let res = {};
+    try { res = JSON.parse(xhr.responseText); } catch (e) {}
+    if (res.error) {
+      el('state').textContent = '失败';
+      log(`失败 ${res.error}: ${res.message}`);
+    } else {
+      el('state').textContent = res.failed ? '完成但有告警' : '完成';
+      log(`完成：写入 ${fmt(res.written)}，跳过 ${fmt(res.skipped)}，用时 ${(res.ms / 1000).toFixed(1)}s`);
+      if (res.failed) log('告警：' + (res.err || 'unknown'));
+      if (res.sha && !res.sha_ok) log('告警：文件 sha256 与刷入数据不一致');
+      setBar('upbar', 100, true);
+      setBar('wrbar', 100, true);
+    }
+    refresh();
+  };
+  xhr.onerror = () => {
+    stopPolling(); busy(false);
+    el('state').textContent = '连接中断';
+    log('连接中断：板卡仍在写入时不要断电');
+    refresh();
+  };
+  xhr.send(blob);
+  startPolling();
+}
+
+async function abort() {
+  const r = await api('/api/abort', { method: 'POST' });
+  log('已请求中止' + (r.error ? '（失败）' : ''));
+}
+
+async function power(mode) {
+  const flashing = xhr && el('go').disabled;
+  if (flashing) {
+    if (!confirm('正在刷写中，此时重启会中断写入并可能损坏数据。仍然继续？')) return;
+  } else {
+    const q = mode === 'maskrom'
+      ? '重启到 Maskrom？板卡会断开并进入 BROM 下载模式，需要重新上电或用瑞芯微工具连接才会退出。'
+      : mode === 'off'
+        ? '关机？板卡会断电，需要手动重新上电或按键才能开机。'
+        : mode === 'web'
+          ? '重启到网页刷机？板卡会重启，跳过 3 秒等待和 Android，直接回到这个页面。'
+          : '重启板卡？';
+    if (!confirm(q)) return;
+  }
+  el('pwrhint').textContent = '下发中…';
+  const r = await api('/api/power?mode=' + mode, { method: 'POST' });
+  if (r.error) {
+    el('pwrhint').textContent = '操作失败：' + (r.message || r.error);
+    return;
+  }
+  stopPolling();
+  busy(false);
+  el('pwrhint').textContent = mode === 'maskrom'
+    ? '已下发，板卡正在进入 Maskrom 下载模式…'
+    : mode === 'off'
+      ? '已下发，板卡正在断电…'
+      : mode === 'web'
+        ? '已下发，板卡重启后直接回到本页，稍等十几秒刷新'
+        : '已下发，板卡将在 1 秒内重启';
+}
+
+el('target').addEventListener('change', renderSkip);
+/* 镜像分区表里的“写”勾选：取消勾选的分区不写进设备 */
+el('parts').addEventListener('change', (e) => {
+  const chk = e.target && e.target.closest ? e.target.closest('input.pchk') : null;
+  if (!chk || !imgInfo) return;
+  const i = Number(chk.dataset.i);
+  const p = imgInfo.parts[i];
+  if (!p) return;
+  p.sel = chk.checked;
+  const tr = chk.closest('tr');
+  if (tr) {
+    tr.classList.toggle('dim', !chk.checked);
+    const act = tr.querySelector('.act');
+    if (act) {
+      act.textContent = !chk.checked ? '跳过'
+        : (p.write === false ? '—'
+          : ((RKFW_PROTECT.indexOf(p.name) >= 0 && el('keepuboot').checked) ? '跳过' : '写入'));
+    }
+  }
+  el('imghint').textContent = hintLine(imgInfo);
+});
+el('file').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  if (f) loadImage(f);
+});
+el('go').addEventListener('click', start);
+el('abort').addEventListener('click', abort);
+el('pwrReboot').addEventListener('click', () => power('reboot'));
+el('pwrOff').addEventListener('click', () => power('off'));
+el('pwrMaskrom').addEventListener('click', () => power('maskrom'));
+el('pwrWeb').addEventListener('click', () => power('web'));
+el('preload').addEventListener('click', pLoad);
+el('ptarget').addEventListener('change', pLoad);
+el('pfile').addEventListener('change', pShowSel);
+el('pgo').addEventListener('click', pStart);
+el('pabort').addEventListener('click', async () => {
+  await api('/api/abort', { method: 'POST' });
+  pLog('已请求中止');
+});
+
+/* ---------- 单刷分区 ---------- */
+
+let pParts = [];
+let pSel = -1;
+let pxhr = null;
+let ppoll = null;
+
+function pLog(msg) {
+  const box = el('plog');
+  box.textContent += msg + '\n';
+  box.scrollTop = box.scrollHeight;
+}
+
+function pTarget() {
+  return targets.find((t) => t.id === el('ptarget').value) || null;
+}
+
+function pSyncGo() {
+  const p = pParts[pSel];
+  const f = el('pfile').files[0];
+  el('pgo').disabled = !(p && f && f.size <= p.bytes);
+}
+
+function pShowSel() {
+  const p = pParts[pSel];
+  if (!p) {
+    el('phint').textContent = '选中分区后选择文件，文件大小不能超过分区容量。';
+    pSyncGo();
+    return;
+  }
+  const f = el('pfile').files[0];
+  const t = pTarget();
+  let s = `${p.name}：起点 ${hex(p.off)}，容量 ${fmt(p.bytes)}`;
+  if (t && p.skip && p.skip.length) s += ' · 与受保护区重叠（重叠部分会被跳过）';
+  if (f) s += ` · 文件 ${fmt(f.size)}${f.size > p.bytes ? ' — 超出分区容量' : ''}`;
+  el('phint').textContent = s;
+  pSyncGo();
+}
+
+async function pLoad() {
+  const t = pTarget();
+  if (!t) {
+    el('pinfo').textContent = '没有可用设备';
+    return;
+  }
+  pParts = [];
+  pSel = -1;
+  el('ptb').innerHTML = '';
+  el('ptable').classList.remove('show');
+  el('pinfo').textContent = '读取分区表…';
+  let r;
+  try {
+    r = await api('/api/parts?target=' + encodeURIComponent(t.id));
+  } catch (e) {
+    el('pinfo').textContent = '请求失败：' + e.message;
+    return;
+  }
+  if (r.error) {
+    el('pinfo').textContent = '读取失败：' + (r.message || r.error);
+    return;
+  }
+  if (r.ok !== 1) {
+    el('pinfo').textContent = '没读到 GPT：' + (r.err || '未知') + '（这张盘可能还没有分区表）';
+    pSyncGo();
+    return;
+  }
+  pParts = (r.parts || []).map((p) => {
+    /* 标记与受保护区重叠的分区，方便一眼看出来 */
+    const hit = (t.skip || []).some(([o, l]) => o < p.off + p.bytes && p.off < o + l);
+    return Object.assign({}, p, { skip: hit });
+  });
+  const tb = el('ptb');
+  pParts.forEach((p, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${p.no}</td><td class="nm">${p.name}</td><td>${hex(p.off)}</td><td>${fmt(p.bytes)}</td>`;
+    if (p.skip) tr.classList.add('dim');
+    tr.addEventListener('click', () => {
+      pSel = i;
+      Array.from(tb.children).forEach((c) => c.classList.remove('sel'));
+      tr.classList.add('sel');
+      pShowSel();
+    });
+    tb.appendChild(tr);
+  });
+  if (!pParts.length) {
+    el('pinfo').textContent = 'GPT 里没有已用分区项';
+    return;
+  }
+  el('ptable').classList.add('show');
+  el('pinfo').textContent = `${pParts.length} 个分区 · 磁盘 ${fmt(r.bytes)} · 块 ${r.blksz} 字节，点一行选中`;
+  pShowSel();
+}
+
+function pStopPoll() {
+  if (ppoll) { clearInterval(ppoll); ppoll = null; }
+}
+
+function pStartPoll() {
+  pStopPoll();
+  ppoll = setInterval(async () => {
+    const s = await api('/api/status');
+    if (s.error) return;
+    el('pwrtext').textContent =
+      `${s.percent}% · 已写 ${fmt(s.written)} · ${fmt(s.kibps)}/s`;
+    setBar('pwrbar', s.percent, s.percent >= 100 && !s.active);
+  }, 500);
+}
+
+function pBusy(on) {
+  el('pgo').disabled = true;
+  el('pabort').disabled = !on;
+  el('preload').disabled = on;
+  el('pfile').disabled = on;
+  el('ptarget').disabled = on;
+}
+
+function pStart() {
+  const p = pParts[pSel];
+  const file = el('pfile').files[0];
+  const t = pTarget();
+  if (!p || !file || !t) { pLog('请先选中分区并选择文件'); return; }
+  if (file.size > p.bytes) {
+    pLog(`文件 ${fmt(file.size)} 超过分区容量 ${fmt(p.bytes)}`);
+    return;
+  }
+  if (!confirm(`把 ${file.name}（${fmt(file.size)}）写入 ${t.label} 的 ${p.name}？` +
+               `\n起点 ${hex(p.off)}，容量 ${fmt(p.bytes)}，原有内容会被覆盖。`)) return;
+
+  const q = new URLSearchParams({
+    target: t.id, offset: String(p.off), size: String(file.size),
+    preserve: '1', verify: el('pverify').checked ? '1' : '0',
+  });
+
+  el('plog').textContent = '';
+  pLog(`写入 ${file.name} → ${t.id} ${p.name} @ ${hex(p.off)} (${fmt(file.size)})`);
+  el('pstate').textContent = '上传中';
+  pBusy(true);
+  setBar('pupbar', 0);
+  setBar('pwrbar', 0);
+
+  pxhr = new XMLHttpRequest();
+  pxhr.open('POST', '/api/flash?' + q.toString());
+  pxhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  pxhr.upload.onprogress = (e) => {
+    if (!e.lengthComputable) return;
+    const pct = e.loaded / e.total * 100;
+    setBar('pupbar', pct, pct >= 100);
+    el('puptext').textContent = `${pct.toFixed(1)}% · ${fmt(e.loaded)} / ${fmt(e.total)}`;
+    el('pstate').textContent = pct >= 100 ? '写入中' : '上传中';
+  };
+  pxhr.onload = () => {
+    pStopPoll();
+    pBusy(false);
+    pSyncGo();
+    let res = {};
+    try { res = JSON.parse(pxhr.responseText); } catch (e) {}
+    if (res.error) {
+      el('pstate').textContent = '失败';
+      pLog(`失败 ${res.error}: ${res.message}`);
+    } else {
+      el('pstate').textContent = res.failed ? '完成但有告警' : '完成';
+      pLog(`完成：写入 ${fmt(res.written)}，用时 ${(res.ms / 1000).toFixed(1)}s`);
+      if (res.failed) pLog('告警：' + (res.err || 'unknown'));
+      setBar('pupbar', 100, true);
+      setBar('pwrbar', 100, true);
+    }
+    refresh();
+  };
+  pxhr.onerror = () => {
+    pStopPoll();
+    pBusy(false);
+    pSyncGo();
+    el('pstate').textContent = '连接中断';
+    pLog('连接中断：板卡仍在写入时不要断电');
+  };
+  pxhr.send(file);
+  pStartPoll();
+}
+
+/* ---------- 设置页 ---------- */
+
+const PANES = { flash: 'pane-flash', parts: 'pane-parts', power: 'pane-power', settings: 'pane-settings', boot: 'pane-boot' };
+
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach((b) =>
+    b.classList.toggle('active', b.dataset.tab === name));
+  for (const key of Object.keys(PANES)) el(PANES[key]).hidden = (key !== name);
+  if (name === 'settings') loadSettings();
+  if (name === 'parts') pLoad();
+  if (name === 'boot') loadBoot();
+}
+
+const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function ipOK(v) {
+  const m = IPV4.exec(v.trim());
+  if (!m) return false;
+  for (let i = 1; i <= 4; i++) {
+    const n = Number(m[i]);
+    if (n > 255 || (m[i].length > 1 && m[i][0] === '0')) return false;
+  }
+  return true;
+}
+
+function syncNetBox() {
+  el('staticbox').style.display = el('netStatic').checked ? 'flex' : 'none';
+}
+
+async function loadSettings() {
+  el('setstate').textContent = '读取中…';
+  const s = await api('/api/settings');
+  if (s.error) {
+    el('setstate').textContent = '读取设置失败';
+    return;
+  }
+  el('netDhcp').checked = s.dhcp !== 0;
+  el('netStatic').checked = s.dhcp === 0;
+  el('sip').value = s.ip || '192.168.1.1';
+  el('smask').value = s.mask || '255.255.255.0';
+  el('sgw').value = s.gw || '';
+  syncNetBox();
+  el('setstate').textContent = '';
+}
+
+async function saveSettings() {
+  const dhcp = el('netDhcp').checked ? 1 : 0;
+  const ip = el('sip').value.trim();
+  const mask = el('smask').value.trim() || '255.255.255.0';
+  const gw = el('sgw').value.trim();
+
+  if (!dhcp) {
+    if (!ipOK(ip)) { el('setstate').textContent = 'IP 地址格式不对'; return false; }
+    if (!ipOK(mask)) { el('setstate').textContent = '子网掩码格式不对'; return false; }
+    if (gw && !ipOK(gw)) { el('setstate').textContent = '网关格式不对'; return false; }
+  }
+
+  const q = new URLSearchParams({
+    dhcp: String(dhcp),
+  });
+  if (!dhcp) { q.set('ip', ip); q.set('mask', mask); q.set('gw', gw); }
+
+  el('setstate').textContent = '保存中…';
+  const r = await api('/api/settings?' + q.toString(), { method: 'POST' });
+  if (r.error) {
+    el('setstate').textContent = '保存失败：' + (r.message || r.error);
+    return false;
+  }
+  el('netDhcp').checked = r.dhcp !== 0;
+  el('netStatic').checked = r.dhcp === 0;
+  syncNetBox();
+  if (!r.saved) {
+    el('setstate').textContent = '已生效，但写入 eMMC 失败（重启后恢复默认）';
+    return false;
+  }
+  const netTxt = dhcp ? '重启后走 DHCP' : '重启后使用 ' + ip;
+  el('setstate').textContent = '已保存，' + netTxt;
+  return true;
+}
+
+async function saveAndReboot() {
+  if (!(await saveSettings())) return;
+  el('setstate').textContent = '保存好了，正在重启…';
+  await api('/api/reboot', { method: 'POST' });
+}
+
+document.querySelectorAll('.tab').forEach((b) =>
+  b.addEventListener('click', () => showTab(b.dataset.tab)));
+el('saveSet').addEventListener('click', saveSettings);
+el('saveSetReboot').addEventListener('click', saveAndReboot);
+el('netDhcp').addEventListener('change', syncNetBox);
+el('netStatic').addEventListener('change', syncNetBox);
+
+/* ---------- 启动页 ---------- */
+
+const BOOT_CLASSES = [
+  { k: 'mmc0', name: 'eMMC', desc: '板载 eMMC 存储（mmc0）' },
+  { k: 'mmc1', name: 'TF 卡', desc: 'SD / TF 卡槽（mmc1），没插卡时自动跳过' },
+  { k: 'usb', name: 'USB', desc: 'U 盘 / USB 移动硬盘，轮到它时先跑一次 usb start' },
+  { k: 'nvme', name: 'NVMe', desc: 'M.2 PCIe 固态，轮到它时先 pci enum + nvme scan' },
+  { k: 'scsi', name: 'SATA', desc: 'SATA 硬盘，走 scsi 扫描' },
+];
+
+let bootOrder = BOOT_CLASSES.map((c) => c.k);
+
+function bootClass(k) {
+  return BOOT_CLASSES.find((c) => c.k === k) || null;
+}
+
+function renderOrder() {
+  const tb = el('ordertb');
+  if (!tb) return;
+  tb.innerHTML = '';
+  bootOrder.forEach((k, i) => {
+    const c = bootClass(k) || { name: k, desc: '未知接口' };
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${i + 1}</td><td>${c.name}</td><td class="dim">${c.desc}</td>` +
+      `<td style="white-space:nowrap;text-align:right">` +
+      `<button class="ghost" data-up="${i}" style="padding:3px 9px;font-size:12px"${i === 0 ? ' disabled' : ''}>↑</button>` +
+      `<button class="ghost" data-dn="${i}" style="padding:3px 9px;font-size:12px;margin-left:4px"${i === bootOrder.length - 1 ? ' disabled' : ''}>↓</button>` +
+      `</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+function moveOrder(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= bootOrder.length) return;
+  [bootOrder[i], bootOrder[j]] = [bootOrder[j], bootOrder[i]];
+  renderOrder();
+  el('bootstate').textContent = '顺序已改，记得点保存';
+}
+
+function renderBootTargets() {
+  const sel = el('btarget');
+  if (!sel) return;
+  const keep = sel.value;
+  sel.innerHTML = '';
+  (targets || []).forEach((t) => {
+    const o = document.createElement('option');
+    o.value = t.id;
+    o.textContent = `${t.label}${t.self ? '  ← 当前设备' : ''}`;
+    sel.appendChild(o);
+  });
+  if (keep && (targets || []).some((t) => t.id === keep)) sel.value = keep;
+  el('bgo').disabled = !(targets || []).length;
+}
+
+async function loadBoot() {
+  el('bootstate').textContent = '读取中…';
+  const s = await api('/api/settings');
+  if (s.error) {
+    el('bootstate').textContent = '读取设置失败';
+    return;
+  }
+  el('autoweb').checked = s.auto === 1;
+  el('scanmmc').checked = s.prescan === 0;
+  el('usbkb').checked = s.usbkb !== 0;
+  el('fallback').checked = s.boot_fallback !== 0;
+  el('keymode').value = (s.key_mode === 'loader' || s.key_mode === 'rom')
+    ? s.key_mode : 'web';
+
+  const seen = new Set();
+  bootOrder = [];
+  const push = (kk) => {
+    if (bootClass(kk) && !seen.has(kk)) { seen.add(kk); bootOrder.push(kk); }
+  };
+  String(s.order || '').split(',').forEach((x) => {
+    const k = x.trim();
+    /* 老版本存的是整类 mmc，展开成 eMMC + TF 两项，位置保持不变 */
+    if (k === 'mmc') { push('mmc0'); push('mmc1'); }
+    else push(k);
+  });
+  BOOT_CLASSES.forEach((c) => push(c.k));
+
+  renderOrder();
+  renderBootTargets();
+  el('bootstate').textContent = '';
+}
+
+async function saveBoot() {
+  el('bootstate').textContent = '保存中…';
+  const q = new URLSearchParams({
+    auto: el('autoweb').checked ? '1' : '0',
+    prescan: el('scanmmc').checked ? '0' : '1',
+    usbkb: el('usbkb').checked ? '1' : '0',
+    boot_fallback: el('fallback').checked ? '1' : '0',
+    key_mode: el('keymode').value,
+    order: bootOrder.join(','),
+  });
+  const r = await api('/api/settings?' + q.toString(), { method: 'POST' });
+  if (r.error) {
+    el('bootstate').textContent = '保存失败：' + (r.message || r.error);
+    return;
+  }
+  if (!r.saved) {
+    el('bootstate').textContent = '已生效，但写入 eMMC 失败（重启后恢复默认）';
+    return;
+  }
+  el('bootstate').textContent = '已保存，下次开机按这个顺序引导';
+}
+
+async function bootNow() {
+  const id = el('btarget').value;
+  const t = (targets || []).find((x) => x.id === id);
+  if (!t) { el('bhint').textContent = '没有可启动的目标设备'; return; }
+  if (!confirm(`确定从 ${t.label} 启动？本页会立即失联，要回到刷机界面需要重新上电或在系统里重启。`)) return;
+  el('bhint').textContent = `正在下发，1 秒后从 ${t.label} 启动…`;
+  const r = await api('/api/boot?target=' + encodeURIComponent(id), { method: 'POST' });
+  if (r.error) {
+    el('bhint').textContent = '启动失败：' + (r.message || r.error);
+    return;
+  }
+  el('bhint').textContent = `已下发，正在从 ${t.label} 启动，若失败会自动回到本页。`;
+}
+
+if (el('ordertb')) {
+  el('ordertb').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.dataset.up !== undefined) moveOrder(Number(b.dataset.up), -1);
+    if (b.dataset.dn !== undefined) moveOrder(Number(b.dataset.dn), 1);
+  });
+}
+if (el('saveBoot')) el('saveBoot').addEventListener('click', saveBoot);
+if (el('bgo')) el('bgo').addEventListener('click', bootNow);
+if (el('rescan')) el('rescan').addEventListener('click', () => rescanDevices('flash'));
+if (el('prescan')) el('prescan').addEventListener('click', () => rescanDevices('parts'));
+
+refresh();
+
+</script>
+</body>
+</html>

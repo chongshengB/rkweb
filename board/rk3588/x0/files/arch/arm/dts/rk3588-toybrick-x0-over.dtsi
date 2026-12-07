@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Toybrick RK3588 X0 (TB-RK3588X) board quirks for U-Boot.
+ *
+ * 直接以 upstream 的 rk3588-toybrick-x0.dts 为板级底座，
+ * 再叠 DC-A588 那套 rkweb/PCIe/USB 的 U-Boot 管线（/rkdev-web 节点在这里面）。
+ */
+
+#include "rk3588-dc-a588-over.dtsi"
+
+/* DC-A588 专有的三路 5V rail：X0 上没有，禁掉，别去动 GPIO1_A1/GPIO1_A4 */
+&{/vcc5v0-usb30} {
+	status = "disabled";
+};
+
+&{/vcc5v0-usb30-host} {
+	status = "disabled";
+};
+
+&{/vcc5v0-usbcon} {
+	status = "disabled";
+};
+
+/* rkdev-web 的 pinctrl 默认指向那两路 DC-A588 的使能脚，换成 X0 的 VBUS 脚 */
+&{/rkdev-web} {
+	pinctrl-names = "default";
+	pinctrl-0 = <&vcc5v0_host_en>;
+};
+
+/* combphy 的节点定义在 rk3588s-u-boot.dtsi 里（U-Boot 追加），
+ * 板级 dts 里提前 &combphy0_ps 会报 label not found，所以挪到这里开 */
+&combphy0_ps {
+	status = "okay";
+};
+
+&combphy2_psu {
+	status = "okay";
+};

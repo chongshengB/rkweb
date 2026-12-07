@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Toybrick RK3588 X10 board quirks for U-Boot.
+ *
+ * 复用 DC-A588 的整条板级管线（PCIe/NVMe、GMAC0、eMMC/SD、USB、HDMI、
+ * RK806 PMIC、rkdev-web），只覆盖 X10 与 DC-A588 原理图不同的部分：
+ *
+ *  - USB 5V：X10 上所有 USB2/USB3 host 口的 VBUS 由 vcc5v0_host(GPIO4_B0)
+ *    开关；另有一路 Type-C 的 vbus5v0_typec(GPIO1_B6)。DC-A588 那三个
+ *    rail（vcc5v0_usb30 / _usb30_host / _usbcon）在 X10 上不存在，禁掉，
+ *    免得去拨 X10 上另有用途的 GPIO1_A1 / GPIO1_A4。
+ *  - GMAC0：PHY 复位脚与 rgmii-rxid 模式同 DC-A588（GPIO4_B3 低有效），
+ *    tx_delay 按 X10 Android dts 取 0x43。
+ *  - 其余（eMMC 为 mmc0、rkweb targets、HDMI force-output）沿用。
+ */
+#include "rk3588-dc-a588-over.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+
+/* ---- DC-A588 专有的 5V rail：X10 上没有，禁掉 ---- */
+&{/vcc5v0-usb30} {
+	status = "disabled";
+};
+
+&{/vcc5v0-usb30-host} {
+	status = "disabled";
+};
+
+&{/vcc5v0-usbcon} {
+	status = "disabled";
+};
+
+/* ---- X10 的 5V rail ---- */
+/ {
+	/* 所有 USB host 口的 VBUS，GPIO4_B0 高有效 */
+	vcc5v0_host: vcc5v0-host {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_host";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&gpio4 RK_PB0 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vcc5v0_host_en>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	/* Type-C 口 VBUS，GPIO1_B6 高有效 */
+	vbus5v0_typec: vbus5v0-typec {
+		compatible = "regulator-fixed";
+		regulator-name = "vbus5v0_typec";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&gpio1 RK_PB6 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vbus5v0_typec_en>;
+	};
+};
+
+&pinctrl {
+	usb {
+		vcc5v0_host_en: vcc5v0-host-en {
+			rockchip,pins = <4 RK_PB0 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		vbus5v0_typec_en: vbus5v0-typec-en {
+			rockchip,pins = <1 RK_PB6 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		/* X10 上 USB 口的电源开关（原厂 dts 的 easyaccess 里那两路） */
+		usb20_power_en: usb20-power-en {
+			rockchip,pins = <4 RK_PA7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		usb31_power_en: usb31-power-en {
+			rockchip,pins = <0 RK_PC4 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+
+/*
+ * USB：
+ *  - OTG 口（usbdrd3_0）在 X10 上接的是普通 USB3 A 口，原厂 dts 就是 host；
+ *    DC-A588 那份这里是 peripheral（板子当 U 盘），照搬过来会导致插 U 盘
+ *    时 XHCI 一直 "timeout on event type 33 / Cannot allocate device context"。
+ *  - phy 节点给 bootph-all，保证 usb start 之前 u2phy/usbdp_phy 已经 probe，
+ *    否则第二个控制器会报 "Failed to get PHY0"。
+ */
+&usbdrd_dwc3_0 {
+	dr_mode = "host";
+};
+
+&u2phy0 {
+	bootph-all;
+};
+
+&u2phy0_otg {
+	bootph-all;
+};
+
+&u2phy1 {
+	bootph-all;
+};
+
+&u2phy1_otg {
+	bootph-all;
+};
+
+&u2phy2 {
+	bootph-all;
+};
+
+&u2phy2_host {
+	bootph-all;
+};
+
+&u2phy3 {
+	bootph-all;
+};
+
+&u2phy3_host {
+	bootph-all;
+};
+
+&usbdp_phy0 {
+	bootph-all;
+};
+
+&usbdp_phy1 {
+	bootph-all;
+};
+
+
+/*
+ * 关键：u2phy 的 power_on/power_off 会直接开关 phy-supply / vbus-supply，
+ * ehci-generic 也会开关自己的 vbus-supply。U-Boot 的 "usb reset" 是
+ * usb_stop() + usb_start()，停的那一下把 vcc5v0_host 关掉 -> GPIO4_B0 被拉低，
+ * 于是所有 host 口 VBUS 掉电，只剩 typec 那一路还有 5V（= 现象：只有 OTG 口有电）。
+ * 所以这里把所有 phy / 控制器侧的 supply 关联全部删掉，VBUS 只由
+ * rkdev.c 的 rkweb_usb_vbus_on() 直接驱动 GPIO，谁都不会再把它关掉。
+ */
+&usb_host0_ehci {
+	/delete-property/ vbus-supply;
+};
+
+&usb_host0_ohci {
+	/delete-property/ vbus-supply;
+};
+
+&usb_host1_ehci {
+	/delete-property/ vbus-supply;
+};
+
+&usb_host1_ohci {
+	/delete-property/ vbus-supply;
+};
+
+&u2phy0_otg {
+	/delete-property/ vbus-supply;
+};
+
+&u2phy1_otg {
+	/delete-property/ vbus-supply;
+};
+
+&u2phy2_host {
+	/delete-property/ phy-supply;
+};
+
+&u2phy3_host {
+	/delete-property/ phy-supply;
+};
+
+/* X10: GMAC0 的 tx_delay 与 DC-A588 差一档，按原厂 dts */
+&gmac0 {
+	/* 显式给出 php-grf，避免 phandle 解析不到时 eqos probe 直接 -EINVAL */
+	rockchip,php-grf = <&php_grf>;
+	tx_delay = <0x43>;
+	/* 原厂 5.1 dtb 里 rx_delay = 0x3f，DC-A588 那份没写（驱动走默认 0x10）。
+	 * RGMII 收方向延迟不对的典型现象就是链路已 up、但收到的包全烂，
+	 * DHCP 广播发得出去、收不回来。这里补齐成原厂值。 */
+	rx_delay = <0x3f>;
+};
+
+/*
+ * X10 原厂 dts 的 PHY 节点只写通用 c22，没有绑 RTL8211F 的 id。
+ * DC-A588 那边写死了 ethernet-phy-id001c.c916，如果 X10 上不是 Realtek
+ * 这颗，realtek 驱动会拿 RTL 私有寄存器去配一颗不认识的 PHY，链路直接起不来。
+ * 这里退回通用 compatible，让 U-Boot 按 MDIO 读回的 PHY ID 自动选驱动。
+ */
+&mdio0 {
+	rgmii_phy0: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x1>;
+	};
+};
+
+/* rkweb 节点 probe 时把 X10 的 VBUS 使能脚 mux 成 GPIO */
+&{/rkdev-web} {
+	pinctrl-names = "default";
+	pinctrl-0 = <&vcc5v0_host_en &vbus5v0_typec_en>;
+};
+
+/*
+ * X10 原厂 dts 里 USB 口的真正电源开关走 easyaccess 这组 GPIO：
+ *   usb20_power = GPIO4_A7（低有效）   usb31_power = GPIO0_C4（高有效）
+ * vcc5v0_host(GPIO4_B0) 只是上游 rail，两个口分别由这两脚控制。
+ * 由 drivers/misc/easyaccess_power.c（CONFIG_EASYACCESS_POWER）按 gpio-names
+ * 逐路拉起，只有带这个节点的板子才会生效。
+ */
+/ {
+	easyaccess {
+		compatible = "evideo,easyaccess";
+		status = "okay";
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb20_power_en &usb31_power_en>;
+		gpios = <&gpio4 RK_PA7 GPIO_ACTIVE_LOW>,
+			<&gpio0 RK_PC4 GPIO_ACTIVE_HIGH>;
+		gpio-names = "usb20_power", "usb31_power";
+	};
+};
