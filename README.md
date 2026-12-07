@@ -16,7 +16,7 @@
 ## 运行流程
 
 1. 上电，U-Boot 启动（`rkdevboot`）。
-2. 3 秒窗口内按任意键（`tools/build.py --hook-rkdev` 已把钩子注入 `rkdev.c`）→ 进入 `rkweb`。
+2. 3 秒窗口内按任意键，或按住电源键 2 秒 → 进入 `rkweb`。
 3. `rkweb` 起网：dts 里有 `address` 就用静态地址，否则执行 `dhcp`。
 4. 串口打印 `rkweb: ready at http://192.168.x.x/`，浏览器打开。
 5. 页面列出当前可写块设备（eMMC / SD / USB / SATA / NVMe），默认选中"当前设备"。

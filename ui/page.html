@@ -212,6 +212,11 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
         <label for="usbkb">需要外接键盘进入 web 刷机<br>
           <span class="hint" style="margin:0">开机等键的 3 秒里先跑一次 usb start，插着的 USB 键盘按任意键就进网页。没有 loader 键的板子用这个；代价是多花 1～2 秒，U 盘也会顺带枚举出来。</span></label>
       </div>
+      <div class="chk">
+        <input type="checkbox" id="pwrkey" checked>
+        <label for="pwrkey">长按电源键 2 秒进网页刷机<br>
+          <span class="hint" style="margin:0">开机等键的 3 秒里按住电源键不放满 2 秒就进网页；按一下就松不算，照常按下面的启动顺序启动。板上有独立 loader 键的，那颗键还是按一下就走。</span></label>
+      </div>
       <div class="chk" style="margin-top:14px">
         <input type="checkbox" id="fallback" checked>
         <label for="fallback">所有引导都失败时，自动回到 web 刷机界面<br>
@@ -1530,6 +1535,7 @@ async function loadBoot() {
   el('autoweb').checked = s.auto === 1;
   el('scanmmc').checked = s.prescan === 0;
   el('usbkb').checked = s.usbkb !== 0;
+  el('pwrkey').checked = s.pwrkey !== 0;
   el('fallback').checked = s.boot_fallback !== 0;
   el('keymode').value = (s.key_mode === 'loader' || s.key_mode === 'rom')
     ? s.key_mode : 'web';
@@ -1558,6 +1564,7 @@ async function saveBoot() {
     auto: el('autoweb').checked ? '1' : '0',
     prescan: el('scanmmc').checked ? '0' : '1',
     usbkb: el('usbkb').checked ? '1' : '0',
+    pwrkey: el('pwrkey').checked ? '1' : '0',
     boot_fallback: el('fallback').checked ? '1' : '0',
     key_mode: el('keymode').value,
     order: bootOrder.join(','),

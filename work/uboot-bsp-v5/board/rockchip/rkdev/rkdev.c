@@ -33,6 +33,7 @@
 DECLARE_GLOBAL_DATA_PTR;
 
 #define RKDEV_WAIT_MS		3000
+#define RKDEV_PWRKEY_HOLD_MS	2000
 #define RKDEV_BOOT_PART		"misc"
 #define RKDEV_BCB_CMD_RECOVERY	"boot-recovery"
 #define RKDEV_BCB_CMD_NORMAL	""
@@ -144,12 +145,73 @@ static int rkdev_bcb_write(const char *command)
 #define RKDEV_KEY_WEB		1
 #define RKDEV_KEY_RECOVERY	2
 
+/* 设置项：电源键长按进网页刷机，默认打开，rkweb_pwrkey=0 关掉 */
+static bool rkdev_pwrkey_on(void)
+{
+	const char *v = env_get("rkweb_pwrkey");
+
+	return !v || *v != '0';
+}
+
+#ifdef CONFIG_BUTTON
+/*
+ * 电源键的引脚状态：1 按下 / 0 松开 / -1 这块板没有 gpio-keys 的 power 节点。
+ *
+ * 不能用 button_is_on(KEY_POWER) 顶替：板上 loader 键（adc-keys）的按键码
+ * 也是 116，分不出按的是哪一颗，而两颗键的行为不一样 —— loader 键按一下
+ * 就走（web / rockusb / maskrom 由 rkweb_key_mode 定），电源键要按满
+ * RKDEV_PWRKEY_HOLD_MS 才算数。dt 里电源键是 ACTIVE_LOW，极性由
+ * gpio_request_by_name() 按节点里 gpio flag 解出来。
+ */
+static int rkdev_pwrkey_state(void)
+{
+	static struct gpio_desc desc;
+	static bool probed;
+	ofnode node;
+
+	if (!probed) {
+		probed = true;
+		node = ofnode_path("/gpio-keys/power");
+		if (!ofnode_valid(node) ||
+		    gpio_request_by_name_nodev(node, "gpios", 0, &desc,
+						GPIOD_IS_IN))
+			desc.dev = NULL;
+	}
+
+	if (!desc.dev)
+		return -1;
+
+	return dm_gpio_get_value(&desc) > 0 ? 1 : 0;
+}
+
+/* loader 键按下：按 rkweb_key_mode 决定去 web / rockusb / maskrom */
+static int rkdev_loader_key(void)
+{
+	const char *km = env_get("rkweb_key_mode");
+
+	printf("rkweb: loader key pressed (mode=%s)\n", km ? km : "web");
+	if (km && !strcmp(km, "rom")) {
+		printf("rkweb: -> bootrom (maskrom) download\n");
+		run_command("rbrom", 0);
+	}
+#ifdef CONFIG_CMD_ROCKUSB
+	if (km && !strcmp(km, "loader")) {
+		printf("rkweb: -> rockusb loader mode\n");
+		run_command("rockusb 0 mmc 0", 0);
+	}
+#endif
+	return RKDEV_KEY_WEB;
+}
+#endif /* CONFIG_BUTTON */
+
 static int rkdev_poll_key(void)
 {
 	const char *want = env_get("rkweb_boot");
 	struct stdio_dev *ksdev = NULL;
 	ulong start;
 	int c;
+	bool __maybe_unused holding = false;
+	ulong __maybe_unused hold_since = 0;
 
 	/* 设置页里选了「重启后进网页刷机」：不等 3 秒，直接进去 */
 	if (want && !strcmp(want, "web")) {
@@ -191,45 +253,57 @@ static int rkdev_poll_key(void)
 			rkweb_fb_init();
 			if (kbd)
 				rkweb_fb_show("USB KEYBOARD READY",
-					      "Press and hold any key",
+					      "Tap any key, or hold POWER 2s,",
 					      "to enter the web flasher",
 					      "");
 			else
 				rkweb_fb_show("NO USB KEYBOARD FOUND",
 					      "Plug a USB keyboard and power cycle,",
-					      "or press any key on the serial console",
+					      "or hold POWER 2s / tap serial key",
 					      "");
 		}
 	}
 #endif
 
 	/* 枚举已经做完，等键窗口从现在开始 */
-	printf("rkweb: any key or loader key -> web flasher (%d ms)\n",
-	       RKDEV_WAIT_MS);
+	printf("rkweb: any key, or hold POWER %d ms -> web flasher (%d ms)\n",
+	       RKDEV_PWRKEY_HOLD_MS, RKDEV_WAIT_MS);
 	start = get_timer(0);
 
-	while (get_timer(start) < RKDEV_WAIT_MS) {
+	/*
+	 * 电源键按着的时候不结束窗口：3 秒到点时要是还差几百毫秒没按满，
+	 * 就这么被踢出去体验太差。
+	 */
+	while (holding || get_timer(start) < RKDEV_WAIT_MS) {
 #ifdef CONFIG_BUTTON
-		/*
-		 * 板上的 volume-up 在 dts 里被改成 KEY_POWER(116)，
-		 * 避开 rockusb_download() 对 KEY_VOLUMEUP 的抢占。
-		 */
-		if (button_is_on(KEY_POWER)) {
-			const char *km = env_get("rkweb_key_mode");
+		int pwr = rkdev_pwrkey_state();
 
-			printf("rkweb: loader key pressed (mode=%s)\n",
-			       km ? km : "web");
-			if (km && !strcmp(km, "rom")) {
-				printf("rkweb: -> bootrom (maskrom) download\n");
-				run_command("rbrom", 0);
+		if (pwr == 1 && rkdev_pwrkey_on()) {
+			ulong now = get_timer(0);
+
+			if (!holding) {
+				holding = true;
+				hold_since = now;
+				printf("rkweb: power key down, hold %d ms to enter web flasher\n",
+				       RKDEV_PWRKEY_HOLD_MS);
 			}
-#ifdef CONFIG_CMD_ROCKUSB
-			if (km && !strcmp(km, "loader")) {
-				printf("rkweb: -> rockusb loader mode\n");
-				run_command("rockusb 0 mmc 0", 0);
+			if (now - hold_since >= RKDEV_PWRKEY_HOLD_MS) {
+				printf("rkweb: power key held %d ms -> web flasher\n",
+				       RKDEV_PWRKEY_HOLD_MS);
+				return RKDEV_KEY_WEB;
 			}
-#endif
-			return RKDEV_KEY_WEB;
+		} else {
+			if (holding) {
+				printf("rkweb: power key released before %d ms, ignored\n",
+				       RKDEV_PWRKEY_HOLD_MS);
+				holding = false;
+			}
+			/*
+			 * 板上的 volume-up 在 dts 里被改成 KEY_POWER(116)，
+			 * 避开 rockusb_download() 对 KEY_VOLUMEUP 的抢占。
+			 */
+			if (button_is_on(KEY_POWER))
+				return rkdev_loader_key();
 		}
 #endif
 		/*
@@ -483,7 +557,7 @@ static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
 U_BOOT_CMD(rkdevboot, 1, 0, do_rkdevboot,
 	   "boot eMMC Android (rkandroid) or Linux, any key for web flasher",
 	   "\n"
-	   "    waits 3s: any key enters 'rkweb'\n"
+	   "    waits 3s: any key, or holding the power key 2s, enters 'rkweb'\n"
 	   "    otherwise boots eMMC using Android partitions or Linux boot files\n");
 
 /* ------------------------------------------------------------------ */

@@ -700,12 +700,14 @@ static void handle_request(struct rkweb_conn *c)
 			const char *ps = env_get("rkweb_prescan");
 			const char *km = env_get("rkweb_key_mode");
 			const char *uk = env_get("rkweb_usbkb");
+			const char *pk = env_get("rkweb_pwrkey");
 
 			snprintf(c->payload, sizeof(c->payload),
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,"
 				 "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
-				 "\"prescan\":%d,\"key_mode\":\"%s\",\"usbkb\":%d}",
+				 "\"prescan\":%d,\"key_mode\":\"%s\",\"usbkb\":%d,"
+				 "\"pwrkey\":%d}",
 				 (!fb || *fb != '0') ? 1 : 0,
 				 (!dh || *dh != '0') ? 1 : 0,
 				 ip ? ip : "",
@@ -716,7 +718,8 @@ static void handle_request(struct rkweb_conn *c)
 				 (od && *od) ? od : "mmc,usb,nvme,scsi",
 				 (ps && !strcmp(ps, "mmc")) ? 0 : 1,
 				 (km && *km) ? km : "web",
-				 (uk && *uk == '0') ? 0 : 1);
+				 (uk && *uk == '0') ? 0 : 1,
+				 (pk && *pk == '0') ? 0 : 1);
 			send_json(c, 200, c->payload);
 			return;
 		}
@@ -831,6 +834,7 @@ static void handle_request(struct rkweb_conn *c)
 			char order[48] = "";
 			int on = -1, dhcp = -1, saved, auto_web = -1, prescan = -1;
 			int usbkb = -1;
+			int pwrkey = -1;
 			char km[12] = "";
 
 			if (v)
@@ -851,6 +855,10 @@ static void handle_request(struct rkweb_conn *c)
 			v = strstr(query, "usbkb=");
 			if (v)
 				usbkb = (v[sizeof("usbkb=") - 1] != '0');
+
+			v = strstr(query, "pwrkey=");
+			if (v)
+				pwrkey = (v[sizeof("pwrkey=") - 1] != '0');
 
 			if (q_get(query, "key_mode", km, sizeof(km)) && km[0]) {
 				if (strcmp(km, "web") && strcmp(km, "loader") &&
@@ -912,6 +920,8 @@ static void handle_request(struct rkweb_conn *c)
 				env_set("rkweb_prescan", prescan ? "all" : "mmc");
 			if (usbkb >= 0)
 				env_set("rkweb_usbkb", usbkb ? "1" : "0");
+			if (pwrkey >= 0)
+				env_set("rkweb_pwrkey", pwrkey ? "1" : "0");
 			if (order[0])
 				env_set("rkweb_order", order);
 			if (dhcp == 0) {
@@ -920,7 +930,7 @@ static void handle_request(struct rkweb_conn *c)
 				env_set("rkweb_gw", gw);
 			}
 			saved = (env_save() == 0);
-			printf("rkweb: settings fallback=%s dhcp=%s auto=%s prescan=%s order=%s key=%s usbkb=%s saved=%d\n",
+			printf("rkweb: settings fallback=%s dhcp=%s auto=%s prescan=%s order=%s key=%s usbkb=%s pwrkey=%s saved=%d\n",
 			       env_get("rkweb_boot_fallback") ? env_get("rkweb_boot_fallback") : "-",
 			       env_get("rkweb_dhcp") ? env_get("rkweb_dhcp") : "-",
 			       env_get("rkweb_auto") ? env_get("rkweb_auto") : "-",
@@ -928,12 +938,13 @@ static void handle_request(struct rkweb_conn *c)
 			       env_get("rkweb_order") ? env_get("rkweb_order") : "-",
 			       env_get("rkweb_key_mode") ? env_get("rkweb_key_mode") : "web",
 			       env_get("rkweb_usbkb") ? env_get("rkweb_usbkb") : "1",
+			       env_get("rkweb_pwrkey") ? env_get("rkweb_pwrkey") : "1",
 			       saved);
 			snprintf(c->payload, sizeof(c->payload),
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,\"ip\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
 				 "\"prescan\":%d,\"key_mode\":\"%s\","
-				 "\"usbkb\":%d,\"saved\":%d}",
+				 "\"usbkb\":%d,\"pwrkey\":%d,\"saved\":%d}",
 				 (env_get("rkweb_boot_fallback") &&
 				  !strcmp(env_get("rkweb_boot_fallback"), "0")) ? 0 : 1,
 				 (env_get("rkweb_dhcp") &&
@@ -954,6 +965,8 @@ static void handle_request(struct rkweb_conn *c)
 				 env_get("rkweb_key_mode") : "web",
 				 (env_get("rkweb_usbkb") &&
 				  !strcmp(env_get("rkweb_usbkb"), "0")) ? 0 : 1,
+				 (env_get("rkweb_pwrkey") &&
+				  !strcmp(env_get("rkweb_pwrkey"), "0")) ? 0 : 1,
 				 saved);
 			send_json(c, 200, c->payload);
 			return;
