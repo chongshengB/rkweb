@@ -56,8 +56,7 @@ rkweb_page.h      由 tools/pack_page.py 从 ui/ 生成（gzip 页面）
 
 整仓一个 git 仓：脚本、板级文件、页面文档，加上 `work/uboot-bsp-v5` 和 `work/rkbin`
 都在里面，改完直接 `git add -A && git commit`，或者 `scripts/save.sh "说明"`。只有
-解包出来的工具链（`work/prebuilts/`）、工具链 tar 包（`work/dist/`）和镜像（`out/`）
-不入库。
+工具链（`work/prebuilts/` 解包结果、`work/dist/` 的 tar 包）和镜像（`out/`）不入库。
 
 ## 构建
 
@@ -159,8 +158,9 @@ DC-A588（`./build.sh dc-a588`，gcc 10.3-2021.07）：
 `build.sh` 开编前会跑一次 `--check`，没就位就自动解包。版本、URL、sha256 都写在
 `deps.lock` 的 `[toolchain]` 段，换版本只改那一处。
 
-注意 `work/prebuilts/`（解包出来的工具链）和 `work/dist/`（tar 包）不入库：`git clone`
-之后跑一次 `tools/get-toolchain.sh` 就补齐了；没网就把 tar 包拷到 `work/dist/` 再跑。
+注意工具链不入库：`git clone` 之后跑一次 `tools/get-toolchain.sh`，本地 `work/dist/`
+没有 tar 包就按 `deps.lock` 里的 url 下（111 MB，下完校验 sha256），有网一次就够；
+没网就用 `--from /path/to/xxx.tar.xz` 指本地包。`build.sh` 开编前会自动做这一步。
 曾经这里的 `bin/` 是一堆指向系统
 gcc 的软链（`/usr/bin/aarch64-linux-gnu-gcc`），`--check` 会把它认成"不合格"并
 提示，不要再那么将就。

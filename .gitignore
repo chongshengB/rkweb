@@ -3,5 +3,6 @@
 /out/
 *.img
 *.tar.gz
+*.tar.xz
 *.dtb
 *.dtbo
