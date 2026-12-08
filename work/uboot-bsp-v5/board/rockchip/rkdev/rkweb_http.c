@@ -23,13 +23,14 @@
 #include "rkweb_page.h"
 
 #define RKWEB_IDLE_MS		20000
-#define RKWEB_STALL_MS		60000
+#define RKWEB_STALL_MS		12000
 #define RKWEB_DRAIN_MS		15000
 
 enum {
 	ST_HEAD = 0,
 	ST_BODY,
 	ST_SEND,
+	ST_DUMP,
 };
 
 struct rkweb_conn {
@@ -47,14 +48,28 @@ struct rkweb_conn {
 	char buf[RKWEB_RESP_MAX];
 	char payload[RKWEB_RESP_MAX];
 	bool close_after;
+	bool keep_alive;
 	bool draining;
+	bool dump_after;
+	bool is_dump;
+	bool dump_eof;
+	u8 *dump_buf;
+	u32 dump_len;
+	u32 dump_off;
+	u64 dump_sent;
+	u64 dump_acked;
+	ulong dump_note;
 	ulong last_ms;
 };
+
+extern ulong g_net_rx_memerr;
+extern ulong g_net_rx_eagain;
 
 static struct rkweb_conn pool[RKWEB_MAX_CONN];
 
 static err_t rkweb_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
 static void rkweb_err(void *arg, err_t err);
+static void dump_pump(struct rkweb_conn *c);
 
 static const char *status_text(int code)
 {
@@ -85,6 +100,10 @@ static void conn_abort(struct rkweb_conn *c)
 {
 	struct tcp_pcb *pcb = c->pcb;
 
+	if (c->is_dump) {
+		c->is_dump = false;
+		rkweb_dump_stop();
+	}
 	if (pcb) {
 		tcp_arg(pcb, NULL);
 		tcp_recv(pcb, NULL);
@@ -121,10 +140,43 @@ static void conn_try_close(struct rkweb_conn *c)
 	conn_drop(c);
 }
 
+static void conn_rearm(struct rkweb_conn *c);
+
+/* 复用连接：把状态机退回读请求头，省掉每片一次三次握手和拥塞窗口爬升 */
+static void conn_rearm(struct rkweb_conn *c)
+{
+	c->state = ST_HEAD;
+	c->hlen = 0;
+	c->clen = 0;
+	c->body = 0;
+	c->cur = 0;
+	c->out_len[0] = c->out_len[1] = 0;
+	c->out_off[0] = c->out_off[1] = 0;
+	c->close_after = false;
+	c->draining = false;
+	c->dump_after = false;
+	c->is_dump = false;
+	c->dump_eof = false;
+	/* 复用连接时这些字段还留着上一片的值，不清掉下一片会被
+	   直接判成“已经读完”而立刻收尾，客户端拿到空响应 */
+	c->dump_buf = NULL;
+	c->dump_len = 0;
+	c->dump_off = 0;
+	c->dump_sent = 0;
+	c->dump_acked = 0;
+	c->dump_note = 0;
+	c->last_ms = get_timer(0);
+}
+
 static void conn_pump(struct rkweb_conn *c)
 {
 	if (!c->pcb)
 		return;
+
+	if (c->state == ST_DUMP) {
+		dump_pump(c);
+		return;
+	}
 
 	for (;;) {
 		u32 left, space, chunk;
@@ -147,7 +199,21 @@ static void conn_pump(struct rkweb_conn *c)
 	}
 
 	tcp_output(c->pcb);
-	if (c->cur >= 2 && c->close_after) {
+	if (c->cur < 2)
+		return;
+	if (c->dump_after) {
+		/* 响应头已经发出去，接着把设备内容流式送走 */
+		c->dump_after = false;
+		c->state = ST_DUMP;
+		dump_pump(c);
+		return;
+	}
+	if (c->close_after) {
+		/* 复用连接时直接退回读请求头，队列已空，握手只做一次 */
+		if (c->keep_alive && !c->draining) {
+			conn_rearm(c);
+			return;
+		}
 		c->draining = true;
 		conn_try_close(c);
 	}
@@ -208,6 +274,169 @@ static void send_page(struct rkweb_conn *c)
 	c->state = ST_SEND;
 	printf("rkweb: serving gzip index, %u bytes\n", rkweb_page_gz_len);
 	conn_pump(c);
+}
+
+/*
+ * 下载文件名：只保留安全字符，缺省 partition.bin
+ */
+static void dump_file_name(const char *in, char *out, int len)
+{
+	int i = 0;
+
+	while (in && *in && i < len - 5) {
+		char ch = *in++;
+
+		if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')
+			out[i++] = ch;
+		else if (ch == ' ' || ch == '.')
+			out[i++] = '_';
+	}
+	out[i] = 0;
+	if (!i)
+		snprintf(out, len, "partition");
+	if (strlen(out) < 4 || strcmp(out + strlen(out) - 4, ".bin"))
+		snprintf(out + strlen(out), len - strlen(out), ".bin");
+}
+
+/* 分区内容直接作为附件下发，Content-Length 是分区字节数 */
+static void send_dump(struct rkweb_conn *c, const char *name, u64 size)
+{
+	int n;
+
+	conn_reset_out(c);
+	n = snprintf(c->buf, sizeof(c->buf),
+		     "HTTP/1.1 200 OK\r\n"
+		     "Content-Type: application/octet-stream\r\n"
+		     "Content-Disposition: attachment; filename=\"%s\"\r\n"
+		     "Cache-Control: no-store\r\n"
+		     "Connection: close\r\n"
+		     "Content-Length: %llu\r\n\r\n",
+		     name, (unsigned long long)size);
+	c->out[0] = (const u8 *)c->buf;
+	c->out_len[0] = n;
+	c->out_len[1] = 0;
+	c->close_after = false;
+	c->dump_after = true;
+	c->dump_eof = false;
+	c->dump_off = 0;
+	c->dump_len = 0;
+	c->dump_sent = 0;
+	c->dump_acked = 0;
+	c->dump_note = get_timer(0);
+	c->state = ST_SEND;
+	printf("rkweb: export %s, %llu bytes\n", name, (unsigned long long)size);
+	conn_pump(c);
+}
+
+/*
+ * 把设备窗口推给 lwIP，直到发送缓冲满了就返回，下一轮 poll 接着推。
+ * 一次 poll 最多推几十 KB，主循环不会被大分区卡死。
+ */
+static void dump_pump(struct rkweb_conn *c)
+{
+	struct tcp_pcb *pcb = c->pcb;
+	int guard;
+
+	/* 一轮别把 16 个 TDES 全占满，留点余量给驱动 */
+	for (guard = 0; guard < 6; guard++) {
+		u32 left, space, chunk;
+		int err, n;
+
+		if (c->dump_off >= c->dump_len) {
+			if (c->dump_eof) {
+				/* 数据已经全部入队，但队里可能还压着没发出去的段。
+				   直接用“读完了”判断收尾会把这些段丢掉，必须等
+				   所有字节都发出去并被确认。 */
+				if (pcb->snd_nxt == pcb->lastack &&
+				    !tcp_sndqueuelen(pcb)) {
+					printf("rkweb: export finished\n");
+					c->is_dump = false;
+					rkweb_dump_stop();
+					if (c->keep_alive) {
+						conn_rearm(c);
+						return;
+					}
+					c->state = ST_SEND;
+					c->cur = 2;
+					c->close_after = true;
+					conn_try_close(c);
+					return;
+				}
+				break;
+			}
+
+			n = rkweb_dump_next(&c->dump_buf, &c->dump_len);
+
+			c->dump_off = 0;
+			if (n < 0) {
+				printf("rkweb: export read error, dropping it\n");
+				conn_abort(c);
+				return;
+			}
+			if (n == 0) {
+				/* 读到头了，剩下的交给下面的发送循环排空 */
+				c->dump_eof = true;
+				c->dump_len = 0;
+				break;
+			}
+		}
+
+		left = c->dump_len - c->dump_off;
+		space = tcp_sndbuf(pcb);
+		/* 对端通告的窗口也要算进来。只按 snd_buf 算空间，会把落在
+		   窗口外的整段硬塞过去，接收方丢弃且不回 ACK，最后只能
+		   abort 掉整条连接。 */
+		{
+			u32 inflight = pcb->snd_nxt - pcb->lastack;
+			u32 wndleft = 0;
+
+			if (pcb->snd_wnd > inflight)
+				wndleft = (u32)pcb->snd_wnd - inflight;
+			g_dump.dbg_wnd = (u32)pcb->snd_wnd;
+			g_dump.dbg_inflight = inflight;
+			g_dump.dbg_sndbuf = space;
+			g_dump.dbg_qlen = tcp_sndqueuelen(pcb);
+			if (wndleft < space)
+				space = wndleft;
+			g_dump.dbg_limit = space;
+		}
+		if (!space) {
+			/* 每 3 秒报一次卡在哪：是发不出去还是没人 ACK */
+			if (get_timer(c->dump_note) > 3000) {
+				printf("rkweb: export wait snd=%u qlen=%u mss=%u "
+				       "wnd=%u inflight=%u "
+				       "sent=%llu ack=%llu off=%u/%u\n",
+				       g_dump.dbg_sndbuf, tcp_sndqueuelen(pcb),
+				       (u32)tcp_mss(pcb),
+				       g_dump.dbg_wnd, g_dump.dbg_inflight,
+				       (unsigned long long)c->dump_sent,
+				       (unsigned long long)c->dump_acked,
+				       c->dump_off, c->dump_len);
+				c->dump_note = get_timer(0);
+			}
+			break;
+		}
+		chunk = min(min(left, space), (u32)tcp_mss(pcb));
+		err = tcp_write(pcb, c->dump_buf + c->dump_off, chunk,
+				TCP_WRITE_FLAG_COPY);
+		if (err != ERR_OK) {
+			if (get_timer(c->dump_note) > 3000) {
+				printf("rkweb: export write err=%d chunk=%u "
+				       "snd=%u qlen=%u\n", err, chunk, space,
+				       tcp_sndqueuelen(pcb));
+				c->dump_note = get_timer(0);
+			}
+			break;
+		}
+		c->dump_off += chunk;
+		c->dump_sent += chunk;
+		c->dump_acked = pcb->lastack;
+		c->last_ms = get_timer(0);
+		rkweb_touch();
+	}
+
+	tcp_output(pcb);
 }
 
 /* ASCII 大小写无关的前缀比较，两边都折成小写 */
@@ -523,6 +752,10 @@ static int do_flash(struct rkweb_conn *c, const char *query)
 	u8 digest[SHA256_SUM_LEN];
 	u8 *sha = NULL;
 
+	if (rkweb_dump_busy()) {
+		send_error(c, 409, "partition export in progress");
+		return 0;
+	}
 	if (!q_get(query, "target", id, sizeof(id))) {
 		send_error(c, 400, "missing target");
 		return 0;
@@ -600,6 +833,100 @@ static int do_flash(struct rkweb_conn *c, const char *query)
 	return 0;
 }
 
+/*
+ * U-Boot 升级：从设备偏移 0 整体重写 loader 区。
+ * keepenv=1（默认）只跳过 env，其余照写；keepenv=0 连 env 一起覆盖，
+ * 此时镜像里的 env 会取代现有的启动参数。
+ */
+static int do_uboot(struct rkweb_conn *c, const char *query)
+{
+	struct rkweb *w = &g_rkweb;
+	char tmp[8];
+	char skipbuf[64];
+	u64 size;
+	bool keepenv = true;
+	bool verify = true;
+	int tgt, ret;
+
+	if (rkweb_dump_busy()) {
+		send_error(c, 409, "partition export in progress");
+		return 0;
+	}
+	if (!c->clen) {
+		send_error(c, 411, "missing Content-Length");
+		return 0;
+	}
+	size = c->clen;
+
+	/* 保护区按当前启动盘算，所以目标必须就是 self */
+	if (w->self >= 0 && w->self < w->ntgt)
+		tgt = w->self;
+	else
+		tgt = rkweb_target_index(w->self_id);
+	if (tgt < 0) {
+		send_error(c, 404, "boot device not found");
+		return 0;
+	}
+	if (size > w->tgt[tgt].bytes) {
+		send_error(c, 413, "image does not fit the device");
+		return 0;
+	}
+	/* 太小的文件多半选错了，别让它从偏移 0 把 idblock 啃掉一块 */
+	if (size < 0x10000) {
+		send_error(c, 400, "file is too small for a u-boot image");
+		return 0;
+	}
+
+	if (q_get(query, "keepenv", tmp, sizeof(tmp)))
+		keepenv = strcmp(tmp, "0") != 0 && strcmp(tmp, "false") != 0;
+	if (q_get(query, "verify", tmp, sizeof(tmp)))
+		verify = strcmp(tmp, "0") != 0 && strcmp(tmp, "false") != 0;
+
+	skipbuf[0] = 0;
+#ifdef CONFIG_ENV_OFFSET
+	if (keepenv)
+		snprintf(skipbuf, sizeof(skipbuf), "0x%x:0x%x",
+			 (unsigned)CONFIG_ENV_OFFSET,
+			 (unsigned)CONFIG_ENV_SIZE);
+#endif
+
+	/* 保留 env 却不知道 env 在哪，宁可拒绝也不能把 env 冲掉 */
+	if (keepenv && !skipbuf[0]) {
+		send_error(c, 500, "environment offset unknown in this build");
+		return 0;
+	}
+
+	g_pend_layout = false;
+	g_pend_tgt = -1;
+
+	ret = rkweb_job_begin(tgt, 0, size, keepenv, NULL, verify);
+	if (ret) {
+		switch (ret) {
+		case -EBUSY:  send_error(c, 409, "another flash is running"); break;
+		case -EPERM:  send_error(c, 403, "full write disabled, keep env or enable it"); break;
+		case -ERANGE: send_error(c, 413, "image does not fit the device"); break;
+		case -EROFS:  send_error(c, 403, "target is read-only"); break;
+		case -ENOMEM: send_error(c, 507, "no memory for the write window"); break;
+		case -ENODEV: send_error(c, 404, "target disappeared"); break;
+		default:      send_error(c, 400, "invalid parameters"); break;
+		}
+		return 0;
+	}
+
+	if (skipbuf[0] && rkweb_job_set_skip(skipbuf)) {
+		rkweb_job_drop();
+		send_error(c, 400, "bad skip list");
+		return 0;
+	}
+
+	printf("rkweb: u-boot upgrade %s, %llu bytes, keepenv %d verify %d\n",
+	       w->tgt[tgt].id, (unsigned long long)size, keepenv, verify);
+
+	c->body = 0;
+	c->state = ST_BODY;
+	return 0;
+}
+
 static void handle_request(struct rkweb_conn *c)
 {
 	char method[8];
@@ -608,6 +935,10 @@ static void handle_request(struct rkweb_conn *c)
 	char *p = c->hdr;
 	char *sp1, *sp2, *qm;
 	const char *val;
+
+	/* keep-alive 会让“一个请求一个连接”的客户端和服务端对连接边界理解不一致，
+	   实测成功率掉到 73%（短响应 + 槽位泄漏），先关掉这个开关 */
+	c->keep_alive = false;
 
 	sp1 = strchr(p, ' ');
 	if (!sp1) {
@@ -649,6 +980,82 @@ static void handle_request(struct rkweb_conn *c)
 	if (!strcmp(method, "GET")) {
 		if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
 			send_page(c);
+			return;
+		}
+		if (!strcmp(path, "/api/dumpstat")) {
+			snprintf(c->payload, sizeof(c->payload),
+				 "{\"active\":%d,\"seq\":%u,\"got\":%llu,\"size\":%llu,"
+				 "\"percent\":%d,"
+				 "\"wnd\":%u,\"inflight\":%u,\"sndbuf\":%u,"
+				 "\"qlen\":%u,\"limit\":%u,"
+				 "\"rxpkt\":%lu,\"rxpoll\":%lu,\"memerr\":%lu,\"eagain\":%lu}",
+				 g_dump.active ? 1 : 0, g_dump.seq,
+				 (unsigned long long)g_dump.got,
+				 (unsigned long long)g_dump.size,
+				 g_dump.size ?
+				 (int)(g_dump.got * 100 / g_dump.size) : 0,
+				 g_dump.dbg_wnd, g_dump.dbg_inflight,
+				 g_dump.dbg_sndbuf, g_dump.dbg_qlen,
+				 g_dump.dbg_limit,
+				 g_rkweb.rx_pkts, g_rkweb.rx_poll,
+				 g_net_rx_memerr, g_net_rx_eagain);
+			send_json(c, 200, c->payload);
+			return;
+		}
+		if (!strcmp(path, "/api/dump")) {
+			char id[RKWEB_ID_LEN];
+			char soff[24], ssize[24], nm[48], fn[64];
+			u64 off, size;
+			int tgt, ret;
+
+			if (g_job.active) {
+				send_error(c, 409, "flash in progress");
+				return;
+			}
+			if (!q_get(query, "target", id, sizeof(id))) {
+				send_error(c, 400, "missing target");
+				return;
+			}
+			tgt = rkweb_target_index(id);
+			if (tgt < 0) {
+				send_error(c, 404, "unknown target");
+				return;
+			}
+			if (!q_get(query, "offset", soff, sizeof(soff)) ||
+			    !q_get(query, "size", ssize, sizeof(ssize))) {
+				send_error(c, 400, "missing range");
+				return;
+			}
+			off = simple_strtoull(soff, NULL, 10);
+			size = simple_strtoull(ssize, NULL, 10);
+			if (!q_get(query, "name", nm, sizeof(nm)))
+				nm[0] = 0;
+			dump_file_name(nm, fn, sizeof(fn));
+
+			ret = rkweb_dump_start(g_rkweb.tgt[tgt].desc, off, size);
+			if (ret) {
+				switch (ret) {
+				case -EBUSY:
+					send_error(c, 409, "another export is running");
+					break;
+				case -ENOMEM:
+					send_error(c, 507, "no memory for the window");
+					break;
+				case -EIO:
+				case -ENODEV:
+					send_error(c, 404, "target disappeared");
+					break;
+				default:
+					send_error(c, 400,
+						   "range not block aligned or out of bounds");
+					break;
+				}
+				return;
+			}
+
+			c->is_dump = true;
+			rkweb_touch();
+			send_dump(c, fn, size);
 			return;
 		}
 		if (!strcmp(path, "/api/parts")) {
@@ -730,6 +1137,10 @@ static void handle_request(struct rkweb_conn *c)
 	if (!strcmp(method, "POST")) {
 		if (!strcmp(path, "/api/flash")) {
 			do_flash(c, query);
+			return;
+		}
+		if (!strcmp(path, "/api/uboot")) {
+			do_uboot(c, query);
 			return;
 		}
 		if (!strcmp(path, "/api/power")) {
@@ -993,7 +1404,7 @@ static err_t rkweb_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t er
 
 	if (!p) {
 		/* 对端半关：正在排空响应就让它发完，由 poll 收尾 */
-		if (c->state == ST_SEND)
+		if (c->state == ST_SEND || c->state == ST_DUMP)
 			return ERR_OK;
 		conn_abort(c);
 		return ERR_ABRT;
@@ -1049,6 +1460,10 @@ static void rkweb_err(void *arg, err_t err)
 	if (!c)
 		return;
 	printf("rkweb: tcp error %d\n", err);
+	if (c->is_dump) {
+		c->is_dump = false;
+		rkweb_dump_stop();
+	}
 	/* lwIP already freed the pcb here */
 	c->pcb = NULL;
 	c->used = false;
@@ -1058,8 +1473,10 @@ static err_t rkweb_sent(void *arg, struct tcp_pcb *pcb, u16_t len)
 {
 	struct rkweb_conn *c = arg;
 
-	if (c)
+	if (c) {
 		c->last_ms = get_timer(0);
+		c->dump_acked += len;
+	}
 	return ERR_OK;
 }
 
@@ -1078,6 +1495,7 @@ static err_t rkweb_accept(void *arg, struct tcp_pcb *pcb, err_t err)
 		}
 	}
 	if (!c) {
+		printf("rkweb: no free connection slot, dropping SYN\n");
 		tcp_abort(pcb);
 		return ERR_ABRT;
 	}
@@ -1127,6 +1545,7 @@ void rkweb_http_unbind(void)
 		if (pool[i].used)
 			conn_abort(&pool[i]);
 	}
+	rkweb_dump_stop();
 	if (w->listen) {
 		tcp_close(w->listen);
 		w->listen = NULL;
@@ -1155,6 +1574,12 @@ void rkweb_http_poll(void)
 		} else if (c->state == ST_HEAD) {
 			if (now - c->last_ms > RKWEB_IDLE_MS) {
 				printf("rkweb: idle connection dropped\n");
+				conn_abort(c);
+			}
+		} else if (c->state == ST_DUMP) {
+			/* 导出时对端一直不收，收尾避免卡住槽位 */
+			if (now - c->last_ms > RKWEB_STALL_MS) {
+				printf("rkweb: export stalled, dropping it\n");
 				conn_abort(c);
 			}
 		} else if (c->state == ST_SEND) {

@@ -199,7 +199,14 @@ struct eqos_tegra186_regs {
 
 /* Descriptors */
 #define EQOS_DESCRIPTORS_TX	16
-#define EQOS_DESCRIPTORS_RX	64
+/*
+ * RX 环原来只有 64，而且 free_pkt 每 8 个才归还一次（cacheline 写回），
+ * 硬件眼里能用的只有 8 个。U-Boot 纯轮询收包，一次 ACK 突发就溢出丢
+ * 包，lwIP 只能重传，最后整条流被 abort。
+ * 环放大到 256、按 64 个一批归还，留 63 个空位给突发。
+ */
+#define EQOS_DESCRIPTORS_RX	256
+#define EQOS_RX_RELEASE_BATCH	64
 #define EQOS_DESCRIPTORS_NUM	(EQOS_DESCRIPTORS_TX + EQOS_DESCRIPTORS_RX)
 #define EQOS_BUFFER_ALIGN	ARCH_DMA_MINALIGN
 #define EQOS_MAX_PACKET_SIZE	ALIGN(1568, ARCH_DMA_MINALIGN)

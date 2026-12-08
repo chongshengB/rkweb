@@ -123,14 +123,37 @@ struct rkweb {
 	ulong last_activity;
 	ulong poweroff_at;
 	ulong rx_bytes;
+	ulong rx_pkts;
+	ulong rx_poll;
 	ulong reboot_at;
 	int reboot_mode;	/* 0 = 普通重启, 1 = 重启到 Maskrom */
 	ulong boot_at;		/* 到点后按 boot_id 直接引导，不等重启 */
 	char boot_id[RKWEB_ID_LEN];
 };
 
+/* 分区导出：一次只驻留一个窗口，由 HTTP 层按需拉取 */
+struct rkweb_dump {
+	bool active;
+	struct blk_desc *desc;
+	u64 off;
+	u64 size;
+	u64 got;
+	u32 seq;
+	u32 win;
+	u32 len;
+	u32 pos;
+	u8 *buf;
+	/* 最近一次发送时的窗口/队列快照，供 /api/dumpstat 排查 */
+	u32 dbg_wnd;
+	u32 dbg_inflight;
+	u32 dbg_sndbuf;
+	u32 dbg_qlen;
+	u32 dbg_limit;
+};
+
 extern struct rkweb g_rkweb;
 extern struct rkweb_job g_job;
+extern struct rkweb_dump g_dump;
 
 /* rkandroid.c */
 int rkand_boot_linux(void);
@@ -174,6 +197,12 @@ int rkweb_job_push(const u8 *buf, u32 len);
 int rkweb_job_end(void);
 void rkweb_job_drop(void);
 int rkweb_job_json(char *buf, int len);
+
+/* rkweb_dump.c */
+bool rkweb_dump_busy(void);
+int rkweb_dump_start(struct blk_desc *desc, u64 off, u64 size);
+int rkweb_dump_next(u8 **buf, u32 *len);
+void rkweb_dump_stop(void);
 
 /* rkweb_http.c */
 int rkweb_http_bind(void);

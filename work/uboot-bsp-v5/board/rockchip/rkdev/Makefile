@@ -6,6 +6,7 @@
 obj-y += rkdev.o
 obj-y += rkweb.o
 obj-y += rkweb_http.o
+obj-y += rkweb_dump.o
 obj-y += rkweb_target.o
 obj-y += rkweb_write.o
 obj-y += rkandroid.o

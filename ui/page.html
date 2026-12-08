@@ -78,6 +78,7 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
     <button class="tab" data-tab="power">电源</button>
     <button class="tab" data-tab="settings">设置</button>
     <button class="tab" data-tab="boot">启动</button>
+    <button class="tab" data-tab="uboot">U-Boot 升级</button>
   </div>
 
   <div id="pane-flash">
@@ -155,6 +156,7 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
       <div class="chk"><input type="checkbox" id="pverify" checked><label for="pverify">写入后回读校验（分区一般不大，建议保持打开）</label></div>
       <div style="display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap">
         <button id="pgo" disabled>写入选中分区</button>
+        <button id="pdump" class="ghost" disabled>导出到电脑</button>
         <button id="pabort" class="ghost" disabled>中止</button>
         <span id="pstate" class="sub" style="margin:0"></span>
       </div>
@@ -162,9 +164,32 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
       <div class="meta"><span>上传</span><span id="puptext">0%</span></div>
       <div class="bar" id="pwrbar"><i></i></div>
       <div class="meta"><span>写入</span><span id="pwrtext">等待</span></div>
+      <div class="bar" id="pdbar"><i></i></div>
+      <div class="meta"><span>导出</span><span id="pdtext">等待</span></div>
       <div class="log" id="plog"></div>
     </div>
   </div><!-- /pane-parts -->
+
+  <div id="pane-uboot" hidden>
+    <div class="card">
+      <label>U-Boot 镜像</label>
+      <input type="file" id="ufile" accept=".img,.bin">
+      <div class="hint" id="uhint">选择整份 uboot.img（例如 16 MiB），从设备偏移 0 开始写。</div>
+      <div class="chk"><input type="checkbox" id="ukeep" checked><label for="ukeep">保留现有的 U-Boot 环境参数（跳过 env 区，不覆盖已保存的启动参数）</label></div>
+      <div class="chk"><input type="checkbox" id="uverify" checked><label for="uverify">写入后回读校验</label></div>
+      <div style="display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap">
+        <button id="ugo" disabled>刷入 U-Boot</button>
+        <button id="uabort" class="ghost" disabled>中止</button>
+        <button id="ureboot" class="ghost" disabled>重启生效</button>
+        <span id="ustate" class="sub" style="margin:0"></span>
+      </div>
+      <div class="bar" id="uupbar"><i></i></div>
+      <div class="meta"><span>上传</span><span id="uuptext">0%</span></div>
+      <div class="bar" id="uwrbar"><i></i></div>
+      <div class="meta"><span>写入</span><span id="uwrtext">等待</span></div>
+      <div class="log" id="ulog"></div>
+    </div>
+  </div><!-- /pane-uboot -->
 
   <div id="pane-settings" hidden>
     <div class="card">
@@ -1193,6 +1218,7 @@ el('preload').addEventListener('click', pLoad);
 el('ptarget').addEventListener('change', pLoad);
 el('pfile').addEventListener('change', pShowSel);
 el('pgo').addEventListener('click', pStart);
+el('pdump').addEventListener('click', pDump);
 el('pabort').addEventListener('click', async () => {
   await api('/api/abort', { method: 'POST' });
   pLog('已请求中止');
@@ -1219,6 +1245,7 @@ function pSyncGo() {
   const p = pParts[pSel];
   const f = el('pfile').files[0];
   el('pgo').disabled = !(p && f && f.size <= p.bytes);
+  el('pdump').disabled = !p;
 }
 
 function pShowSel() {
@@ -1238,6 +1265,7 @@ function pShowSel() {
 }
 
 async function pLoad() {
+  pDumpStopPoll();
   const t = pTarget();
   if (!t) {
     el('pinfo').textContent = '没有可用设备';
@@ -1308,6 +1336,7 @@ function pStartPoll() {
 
 function pBusy(on) {
   el('pgo').disabled = true;
+  el('pdump').disabled = true;
   el('pabort').disabled = !on;
   el('preload').disabled = on;
   el('pfile').disabled = on;
@@ -1377,9 +1406,221 @@ function pStart() {
   pStartPoll();
 }
 
+let pdTimer = null;
+
+function pDumpStopPoll() {
+  if (pdTimer) { clearInterval(pdTimer); pdTimer = null; }
+}
+
+let pdBusy = false;
+
+/* 长连接里浏览器一旦不读 socket，内核接收缓冲（约 128 KB）填满就会通告
+   零窗口，板子卡在 send 上出不来。拆成 4 MB 一段，一个连接几十毫秒就关。 */
+const PDUMP_CHUNK = 64 * 1024;   /* 单片单独一条连接：大块会在设备侧累积丢 ACK */
+const PDUMP_TRY = 12;            /* 设备侧偶发丢 ACK，单片多试几次 */
+const PDUMP_BACKOFF = 150;       /* 重试间隔，太大会把整个导出拖慢 */
+
+async function pDumpFetch(target, offset, size, name) {
+  let last = null;
+  for (let i = 0; i < PDUMP_TRY; i++) {
+    try {
+      const q = new URLSearchParams({
+        target, offset: String(offset), size: String(size), name,
+      });
+      const r = await fetch('/api/dump?' + q.toString(), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const buf = await r.arrayBuffer();
+      if (buf.byteLength !== size)
+        throw new Error(`只收到 ${buf.byteLength}/${size}`);
+      return buf;
+    } catch (e) {
+      last = e;
+      await new Promise(res => setTimeout(res, PDUMP_BACKOFF * (i + 1)));
+    }
+  }
+  throw last;
+}
+
+async function pDump() {
+  const p = pParts[pSel];
+  const t = pTarget();
+  if (!p || !t) { pLog('请先读分区表并选中一行'); return; }
+  if (pdBusy) return;
+  pdBusy = true;
+  el('pdump').disabled = true;
+
+  const name = p.name.replace(/[^\w.-]+/g, '_') + '.bin';
+  el('plog').textContent = '';
+  pLog(`导出 ${p.name}（${fmt(p.bytes)}）→ 浏览器下载目录，文件名 ${name}`);
+  pLog(`分 ${Math.ceil(p.bytes / PDUMP_CHUNK)} 段拉取，每段 ${fmt(PDUMP_CHUNK)}。`);
+  el('pstate').textContent = '导出中';
+  setBar('pdbar', 0);
+  el('pdtext').textContent = '准备中';
+
+  const parts = [];
+  let done = 0;
+  try {
+    while (done < p.bytes) {
+      const n = Math.min(PDUMP_CHUNK, p.bytes - done);
+      parts.push(await pDumpFetch(t.id, p.off + done, n, p.name));
+      done += n;
+      const pct = done / p.bytes * 100;
+      setBar('pdbar', pct);
+      el('pdtext').textContent =
+        `${pct.toFixed(1)}% · 已取 ${fmt(done)} / ${fmt(p.bytes)}`;
+    }
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    parts.length = 0;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 120000);
+    setBar('pdbar', 100, true);
+    el('pdtext').textContent = `已取 ${fmt(p.bytes)}`;
+    el('pstate').textContent = '导出完成';
+    pLog(`导出完成：${fmt(p.bytes)}，已交给浏览器保存`);
+  } catch (e) {
+    setBar('pdbar', 0);
+    el('pdtext').textContent = `中断 · 已取 ${fmt(done)}`;
+    el('pstate').textContent = '导出中断';
+    pLog(`导出中断（已取 ${fmt(done)}）：${e && e.message ? e.message : e}`);
+  }
+  el('pdump').disabled = false;
+  pdBusy = false;
+}
+
+/* ---------- U-Boot 升级 ---------- */
+
+let uxhr = null;
+let upoll = null;
+
+function uLog(msg) {
+  const box = el('ulog');
+  box.textContent += msg + '\n';
+  box.scrollTop = box.scrollHeight;
+}
+
+function uShow() {
+  const f = el('ufile').files[0];
+  el('ugo').disabled = !f || uxhr !== null;
+  el('uhint').textContent = f
+    ? `${f.name} · ${fmt(f.size)} → 偏移 0（${el('ukeep').checked ? '保留 env' : '整片覆盖'}）`
+    : '选择整份 uboot.img（例如 16 MiB），从设备偏移 0 开始写。';
+}
+
+function uStopPoll() {
+  if (upoll) { clearInterval(upoll); upoll = null; }
+}
+
+function uStartPoll() {
+  uStopPoll();
+  upoll = setInterval(async () => {
+    const s = await api('/api/status');
+    if (s.error) return;
+    el('uwrtext').textContent =
+      `${s.percent}% · 已写 ${fmt(s.written)} · ${fmt(s.kibps)}/s`;
+    setBar('uwrbar', s.percent, s.percent >= 100 && !s.active);
+  }, 500);
+}
+
+function uBusy(on) {
+  el('ugo').disabled = true;
+  el('uabort').disabled = !on;
+  el('ufile').disabled = on;
+  el('ukeep').disabled = on;
+  el('uverify').disabled = on;
+}
+
+function uStart() {
+  const f = el('ufile').files[0];
+  if (!f) { uLog('请先选择 uboot.img'); return; }
+
+  const keep = el('ukeep').checked;
+  const t = targets.find((x) => x.self) || null;
+  const dev = t ? t.label : '当前启动盘';
+  const what = keep
+    ? `${f.name}（${fmt(f.size)}）→ ${dev} 偏移 0，保留现有 env`
+    : `${f.name}（${fmt(f.size)}）→ ${dev} 偏移 0，整片覆盖\n现有的 U-Boot 环境参数会被镜像里的内容替换`;
+  if (!confirm(`刷入 ${what}？\n写入过程中断电可能让板子起不来，请勿断电。`)) return;
+
+  const q = new URLSearchParams({
+    keepenv: keep ? '1' : '0',
+    verify: el('uverify').checked ? '1' : '0',
+  });
+
+  el('ulog').textContent = '';
+  uLog(`刷入 ${f.name}（${fmt(f.size)}）@ 0${keep ? '，保留 env' : '，整片覆盖'}`);
+  el('ustate').textContent = '上传中';
+  uBusy(true);
+  setBar('uupbar', 0);
+  setBar('uwrbar', 0);
+  el('ureboot').disabled = true;
+
+  uxhr = new XMLHttpRequest();
+  uxhr.open('POST', '/api/uboot?' + q.toString());
+  uxhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  uxhr.upload.onprogress = (e) => {
+    if (!e.lengthComputable) return;
+    const pct = e.loaded / e.total * 100;
+    setBar('uupbar', pct, pct >= 100);
+    el('uuptext').textContent = `${pct.toFixed(1)}% · ${fmt(e.loaded)} / ${fmt(e.total)}`;
+    el('ustate').textContent = pct >= 100 ? '写入中' : '上传中';
+  };
+  uxhr.onload = () => {
+    uStopPoll();
+    const x = uxhr;
+    uxhr = null;
+    uBusy(false);
+    uShow();
+    let res = {};
+    try { res = JSON.parse(x.responseText); } catch (e) {}
+    if (res.error) {
+      el('ustate').textContent = '失败';
+      uLog(`失败 ${res.error}: ${res.message}`);
+    } else {
+      el('ustate').textContent = res.failed ? '完成但有告警' : '完成';
+      uLog(`完成：写入 ${fmt(res.written)}，用时 ${(res.ms / 1000).toFixed(1)}s`);
+      if (res.skipped) uLog(`跳过 ${fmt(res.skipped)}（env 保持原样）`);
+      if (res.failed) uLog('告警：' + (res.err || 'unknown'));
+      setBar('uupbar', 100, true);
+      setBar('uwrbar', 100, true);
+      el('ureboot').disabled = false;
+      if (!keep) uLog('整片覆盖：镜像里的 env 已落到设备，重启前别在设置页保存，否则会用内存里的旧参数盖回。');
+      uLog('断电重启后生效。');
+    }
+    refresh();
+  };
+  uxhr.onerror = () => {
+    uStopPoll();
+    uxhr = null;
+    uBusy(false);
+    uShow();
+    el('ustate').textContent = '连接中断';
+    uLog('连接中断：板卡可能仍在写入，不要断电。');
+  };
+  uxhr.send(f);
+  uStartPoll();
+}
+
+el('ufile').addEventListener('change', uShow);
+el('ukeep').addEventListener('change', uShow);
+el('ugo').addEventListener('click', uStart);
+el('uabort').addEventListener('click', async () => {
+  await api('/api/abort', { method: 'POST' });
+  uLog('已请求中止');
+});
+el('ureboot').addEventListener('click', async () => {
+  if (!confirm('现在重启板子？')) return;
+  await api('/api/reboot', { method: 'POST' });
+});
+
 /* ---------- 设置页 ---------- */
 
-const PANES = { flash: 'pane-flash', parts: 'pane-parts', power: 'pane-power', settings: 'pane-settings', boot: 'pane-boot' };
+const PANES = { flash: 'pane-flash', parts: 'pane-parts', uboot: 'pane-uboot', power: 'pane-power', settings: 'pane-settings', boot: 'pane-boot' };
 
 function showTab(name) {
   document.querySelectorAll('.tab').forEach((b) =>
@@ -1387,6 +1628,7 @@ function showTab(name) {
   for (const key of Object.keys(PANES)) el(PANES[key]).hidden = (key !== name);
   if (name === 'settings') loadSettings();
   if (name === 'parts') pLoad();
+  if (name === 'uboot') uShow();
   if (name === 'boot') loadBoot();
 }
 

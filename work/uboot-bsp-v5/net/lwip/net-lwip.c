@@ -50,8 +50,13 @@ static err_t linkoutput(struct netif *netif, struct pbuf *p)
 	err = eth_get_ops(udev)->send(udev, pp ? pp : p->payload, p->tot_len);
 	free(pp);
 	if (err) {
-		debug("send error %d\n", err);
-		return ERR_ABRT;
+		/*
+		 * ERR_ABRT 在 lwIP 里是「pcb 已被释放」的意思，linkoutput
+		 * 返回它会让 tcp_output 把连接当死链处理。发不出去只是丢一
+		 * 个包，返回 ERR_IF 让上层重传即可。
+		 */
+		printf("lwip: send failed err=%d len=%u\n", err, p->tot_len);
+		return ERR_IF;
 	}
 
 	return ERR_OK;
@@ -226,6 +231,9 @@ int net_init(void)
 	return 0;
 }
 
+ulong g_net_rx_memerr;
+ulong g_net_rx_eagain;
+
 static struct pbuf *alloc_pbuf_and_copy(uchar *data, int len)
 {
 	struct pbuf *p, *q;
@@ -233,6 +241,7 @@ static struct pbuf *alloc_pbuf_and_copy(uchar *data, int len)
 	/* We allocate a pbuf chain of pbufs from the pool. */
 	p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
 	if (!p) {
+		g_net_rx_memerr++;
 		LINK_STATS_INC(link.memerr);
 		LINK_STATS_INC(link.drop);
 		return NULL;
@@ -276,8 +285,10 @@ int net_lwip_rx(struct udevice *udev, struct netif *netif)
 		if (len <= 0)
 			break;
 	}
-	if (len == -EAGAIN)
+	if (len == -EAGAIN) {
+		g_net_rx_eagain++;
 		len = 0;
+	}
 
 	/*
 	 * 返回值语义：>0 表示这一轮收到了包。

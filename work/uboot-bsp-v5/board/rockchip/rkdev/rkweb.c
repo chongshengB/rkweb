@@ -595,6 +595,10 @@ int rkweb_serve(void)
 	while (1) {
 		int rx = net_lwip_rx(w->eth, w->netif);
 
+		w->rx_poll++;
+		if (rx > 0)
+			w->rx_pkts += (ulong)rx;
+
 		sys_check_timeouts();
 		rkweb_http_poll();
 		if (w->poweroff_at && (long)(get_timer(0) - w->poweroff_at) >= 0) {

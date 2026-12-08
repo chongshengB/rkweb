@@ -1098,6 +1098,13 @@ static int eqos_send(struct udevice *dev, void *packet, int length)
 	debug("%s(dev=%p, packet=%p, length=%d):\n", __func__, dev, packet,
 	      length);
 
+	/* tx_dma_buf 只有一个，超长就是 memcpy 溢出，必须先挡住 */
+	if (length > EQOS_MAX_PACKET_SIZE) {
+		printf("eqos: send length %d > %d, dropped\n", length,
+		       EQOS_MAX_PACKET_SIZE);
+		return -EMSGSIZE;
+	}
+
 	memcpy(eqos->tx_dma_buf, packet, length);
 	eqos->config->ops->eqos_flush_buffer(eqos->tx_dma_buf, length);
 
@@ -1126,7 +1133,15 @@ static int eqos_send(struct udevice *dev, void *packet, int length)
 		udelay(1);
 	}
 
-	debug("%s: TX timeout\n", __func__);
+	printf("eqos: TX timeout (len=%d, desc=%d), recovering\n", length,
+	       eqos->tx_desc_idx);
+
+	/*
+	 * 硬件没把 OWN 还回来，就把描述符硬收回来：否则 16 个 TDES 会被
+	 * 一个个占住，占满之后连 ACK 都发不出去，整条链路静默。
+	 */
+	tx_desc->des3 = EQOS_DESC3_FD | EQOS_DESC3_LD | length;
+	eqos->config->ops->eqos_flush_desc(tx_desc);
 
 	return -ETIMEDOUT;
 }
@@ -1157,7 +1172,7 @@ static int eqos_recv(struct udevice *dev, int flags, uchar **packetp)
 static int eqos_free_pkt(struct udevice *dev, uchar *packet, int length)
 {
 	struct eqos_priv *eqos = dev_get_priv(dev);
-	u32 idx, idx_mask = eqos->desc_per_cacheline - 1;
+	u32 idx;
 	uchar *packet_expected;
 	struct eqos_desc *rx_desc = NULL;
 
@@ -1173,32 +1188,39 @@ static int eqos_free_pkt(struct udevice *dev, uchar *packet, int length)
 
 	eqos->config->ops->eqos_inval_buffer(packet, length);
 
-	if ((eqos->rx_desc_idx & idx_mask) == idx_mask) {
-		for (idx = eqos->rx_desc_idx - idx_mask;
+	/*
+	 * 攒够 EQOS_RX_RELEASE_BATCH 个再一次性归还，tail pointer 停在这一批
+	 * 的最后一个上。逐包归还会让 tail 紧贴 head，硬件眼里一个空位都没
+	 * 有，比批量归还更糟。
+	 */
+	if ((eqos->rx_desc_idx & (EQOS_RX_RELEASE_BATCH - 1)) ==
+	    (EQOS_RX_RELEASE_BATCH - 1)) {
+		ulong addr64;
+
+		for (idx = eqos->rx_desc_idx - (EQOS_RX_RELEASE_BATCH - 1);
 		     idx <= eqos->rx_desc_idx;
 		     idx++) {
-			ulong addr64;
-
 			rx_desc = eqos_get_desc(eqos, idx, true);
 			rx_desc->des0 = 0;
 			rx_desc->des1 = 0;
 			mb();
 			eqos->config->ops->eqos_flush_desc(rx_desc);
-			eqos->config->ops->eqos_inval_buffer(packet, length);
-			addr64 = (ulong)(eqos->rx_dma_buf + (idx * EQOS_MAX_PACKET_SIZE));
+			addr64 = (ulong)(eqos->rx_dma_buf +
+					 (idx * EQOS_MAX_PACKET_SIZE));
 			rx_desc->des0 = lower_32_bits(addr64);
 			rx_desc->des1 = upper_32_bits(addr64);
 			rx_desc->des2 = 0;
 			/*
-			 * Make sure that if HW sees the _OWN write below,
-			 * it will see all the writes to the rest of the
+			 * Make sure that if HW sees the _OWN write below, it
+			 * will see all the writes to the rest of the
 			 * descriptor too.
 			 */
 			mb();
 			rx_desc->des3 = EQOS_DESC3_OWN | EQOS_DESC3_BUF1V;
 			eqos->config->ops->eqos_flush_desc(rx_desc);
 		}
-		writel((ulong)rx_desc, &eqos->dma_regs->ch0_rxdesc_tail_pointer);
+		writel((ulong)rx_desc,
+		       &eqos->dma_regs->ch0_rxdesc_tail_pointer);
 	}
 
 	eqos->rx_desc_idx++;

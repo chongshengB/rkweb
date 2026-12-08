@@ -113,6 +113,12 @@ env1   0x01020000 + 0x00020000
 - `preserve=1`（页面默认勾选）：整盘镜像也可以刷，U-Boot 与环境保留。
 - `preserve=0`：真正整盘覆盖，需要 dts 打开 `allow-full-write`，页面上还要二次确认。
 
+「U-Boot 升级」页走另一条路：固定写 `self` 设备的偏移 0，只跳过这一版 U-Boot
+编译时用的环境区（`CONFIG_ENV_OFFSET` / `CONFIG_ENV_SIZE`，默认 0x3f0000 + 64 KB），
+其余整片重写，所以升级 loader 不会冲掉已保存的启动参数。取消勾选「保留环境参数」
+就按整片覆盖处理，镜像自带的 env 会取代现在的参数（这一档同样受
+`allow-full-write` 约束）。
+
 ## HTTP 接口
 
 见 `docs/API.md`。要点：一次请求一条连接，无 keep-alive、无 chunked；固件体就是裸 `application/octet-stream`，参数全在 query 里，这样 U-Boot 侧不需要 multipart 解析。
