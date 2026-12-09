@@ -237,6 +237,12 @@ int plat_boot_mode(void)
 		return boot_mode[PL];
 }
 
+/* 板级钩子：接管 reboot loader 时返回 1，rockusb 就不再启动 */
+__weak int rkdev_loader_grab(void)
+{
+	return 0;
+}
+
 int setup_boot_mode(void)
 {
 	char env_preboot[256] = {0};
@@ -266,6 +272,8 @@ int setup_boot_mode(void)
 		break;
 #endif
 	case BOOT_MODE_LOADER:
+		if (rkdev_loader_grab())
+			break;
 		printf("enter Rockusb!\n");
 		env_set("preboot", "setenv preboot; download");
 		run_command("download", 0);

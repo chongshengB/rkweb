@@ -74,9 +74,7 @@ static bool job_region_hit(u64 off, u64 len)
 	/* 散列模式：哪些不写由调用方给的段表决定 */
 	if (jb->nseg)
 		return false;
-	/* 写别的盘：没什么可保护的 */
-	if (!rkweb_job_on_self())
-		return false;
+	/* 显式 skip 列表是调用方点名要保护的，跟目标是不是 self 无关 */
 	if (jb->nskip) {
 		for (i = 0; i < jb->nskip; i++)
 			if (off < jb->skip_off[i] + jb->skip_len[i] &&
@@ -84,6 +82,9 @@ static bool job_region_hit(u64 off, u64 len)
 				return true;
 		return false;
 	}
+	/* 写别的盘：没什么可保护的 */
+	if (!rkweb_job_on_self())
+		return false;
 	if (!jb->preserve)
 		return false;
 	return rkweb_region_hit(off, len);
@@ -97,8 +98,6 @@ static bool job_region_next(u64 from, u64 end, u64 *start, u64 *stop)
 
 	/* 散列模式：段表已经决定写哪里，不再套用 DT 保护区 */
 	if (jb->nseg)
-		return false;
-	if (!rkweb_job_on_self())
 		return false;
 
 	if (jb->nskip) {
@@ -117,6 +116,8 @@ static bool job_region_next(u64 from, u64 end, u64 *start, u64 *stop)
 		}
 		return found;
 	}
+	if (!rkweb_job_on_self())
+		return false;
 	if (!jb->preserve)
 		return false;
 	return rkweb_region_next(from, end, start, stop);
@@ -303,6 +304,38 @@ static int rkweb_write_window(u64 base, u32 len)
 		off += chunk;
 	}
 
+	return 0;
+}
+
+/*
+ * 写 uboot 时先把盘头 34 个扇区（保护性 MBR + GPT 主表）读进内存，
+ * 作业结束时原样写回。这样即使跳过区间因为目标判定没生效，
+ * 分区表也一定还在。
+ */
+int rkweb_job_keep_gpt(bool on)
+{
+	u32 blk = jb->desc ? jb->desc->blksz : 512;
+
+	if (!on) {
+		jb->keepgpt = false;
+		return 0;
+	}
+	if (!jb->desc)
+		return -ENODEV;
+	if (!jb->gptbak)
+		jb->gptbak = malloc(34 * blk);
+	if (!jb->gptbak)
+		return -ENOMEM;
+	if (blk_dread(jb->desc, 0, 34, jb->gptbak) != 34) {
+		free(jb->gptbak);
+		jb->gptbak = NULL;
+		return -EIO;
+	}
+	jb->keepgpt = true;
+	if (memcmp(jb->gptbak + blk, "EFI PART", 8))
+		printf("rkweb: gpt header signature invalid, backup is useless\n");
+	else
+		printf("rkweb: gpt backed up\n");
 	return 0;
 }
 
@@ -510,6 +543,8 @@ int rkweb_job_begin(int tgt, u64 offset, u64 size, bool preserve,
 	}
 	jb->start_ms = get_timer(0);
 	/* 每次作业都从干净状态开始：上一次的段表/保留区不能漏到这一次 */
+	jb->keepgpt = false;
+	jb->gptbak = NULL;
 	jb->nseg = 0;
 	jb->cur_seg = 0;
 	jb->win_dev = 0;
@@ -713,6 +748,17 @@ int rkweb_job_end(void)
 			return ret;
 	}
 
+	if (jb->keepgpt && jb->gptbak) {
+		ulong g = blk_dwrite(jb->desc, 0, 34, jb->gptbak);
+
+		if (g != 34) {
+			printf("rkweb: gpt restore failed (%lu/34)\n", g);
+			ret = ret ? ret : -EIO;
+		} else {
+			printf("rkweb: gpt restored\n");
+		}
+	}
+
 	if (jb->do_sha)
 		sha256_finish(&jb->sha, jb->digest);
 	jb->active = false;
@@ -733,8 +779,19 @@ void rkweb_job_drop(void)
 {
 	if (jb->active)
 		printf("rkweb: dropping active job\n");
+	/*
+	 * 上传中途断开、被中止或者出错时走的是这条路径，不是 rkweb_job_end()。
+	 * 已经写出去的窗口可能把盘头覆盖了，这里必须把备份的分区表写回去，
+	 * 否则一次断连就能把 GPT 弄没。
+	 */
+	if (jb->active && jb->keepgpt && jb->gptbak && jb->written) {
+		ulong g = blk_dwrite(jb->desc, 0, 34, jb->gptbak);
+
+		printf("rkweb: gpt restored after drop (%lu/34)\n", g);
+	}
 	free(jb->win);
 	free(jb->bak);
+	free(jb->gptbak);
 	memset(jb, 0, sizeof(*jb));
 }
 

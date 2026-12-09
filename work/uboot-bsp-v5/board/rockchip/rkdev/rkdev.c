@@ -37,6 +37,8 @@ DECLARE_GLOBAL_DATA_PTR;
 #define RKDEV_BOOT_PART		"misc"
 #define RKDEV_BCB_CMD_RECOVERY	"boot-recovery"
 #define RKDEV_BCB_CMD_NORMAL	""
+#define RKDEV_BCB_CMD_LOADER	"bootloader"
+#define RKDEV_BCB_CMD_LOADER_ALT	"loader"
 
 #ifdef CONFIG_USB_DWC3
 #define CRU_BASE		0xfd7c0000
@@ -135,6 +137,65 @@ static int rkdev_bcb_write(const char *command)
 	free(bcb);
 
 	return ret == 4 ? 0 : -EIO;
+}
+
+/* 读出 misc 分区里的 command，失败时把 out 置空 */
+static int rkdev_bcb_read(char *cmd, size_t n)
+{
+	struct blk_desc *dev_desc;
+	struct disk_partition info;
+	struct rkdev_bcb *bcb;
+	int ret;
+
+	if (!cmd || n < 1)
+		return -EINVAL;
+	cmd[0] = 0;
+
+	dev_desc = blk_get_dev("mmc", 0);
+	if (!dev_desc)
+		return -ENODEV;
+	if (part_get_info_by_name_strict(dev_desc, RKDEV_BOOT_PART, &info) < 0)
+		return -ENOENT;
+
+	bcb = malloc(sizeof(*bcb));
+	if (!bcb)
+		return -ENOMEM;
+	ret = blk_dread(dev_desc, info.start, 4, bcb);
+	if (ret != 4) {
+		free(bcb);
+		return -EIO;
+	}
+	bcb->command[sizeof(bcb->command) - 1] = 0;
+	strlcpy(cmd, bcb->command, n);
+	free(bcb);
+
+	return 0;
+}
+
+/* 设置项：从系统里 reboot loader 时是否由 rkweb 接管，默认打开 */
+static bool rkdev_reboot_loader_on(void)
+{
+	const char *v = env_get("rkweb_reboot_loader");
+
+	return !v || *v != '0';
+}
+
+/*
+ * reboot loader 走的是 boot mode 寄存器（不是 misc 的 BCB）：系统重启时
+ * 把寄存器写成 BOOT_LOADER，U-Boot 的 setup_boot_mode() 认出来就直接
+ * run_command("download") 进 rockusb，根本轮不到 bootcmd 里的 rkdevboot。
+ * 所以在 setup_boot_mode() 那个分支上挂这个钩子，开关打开就把这单接过来，
+ * 让流程继续往下走，由 rkdevboot 进网页刷机。
+ */
+int rkdev_loader_grab(void)
+{
+	if (!rkdev_reboot_loader_on())
+		return 0;
+
+	printf("rkweb: reboot loader request taken over -> web flasher\n");
+	env_set("rkweb_force_web", "1");
+
+	return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,9 +581,25 @@ static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
 			char *const argv[])
 {
 	int key;
+	char bcb[40];
 
-	/* 设置页勾了「开机直接进网页刷机」：不等按键，也不先启动系统 */
-	if (rkdev_auto_web()) {
+	/*
+	 * 系统里执行 reboot loader 会往 misc 的 BCB 写 "bootloader"。
+	 * 开关打开就把这单接过来，清掉 BCB 再进网页刷机，免得系统那边
+	 * 下一轮又看到这条命令；开关关着就原样交给系统自己的逻辑。
+	 */
+	if (env_get("rkweb_force_web")) {
+		printf("rkweb: boot mode register said loader, going to web flasher\n");
+		env_set("rkweb_force_web", NULL);
+		key = RKDEV_KEY_WEB;
+	} else if (rkdev_reboot_loader_on() &&
+	    rkdev_bcb_read(bcb, sizeof(bcb)) == 0 &&
+	    (!strcmp(bcb, RKDEV_BCB_CMD_LOADER) ||
+	     !strcmp(bcb, RKDEV_BCB_CMD_LOADER_ALT))) {
+		printf("rkweb: BCB '%s' -> web flasher\n", bcb);
+		rkdev_bcb_write(RKDEV_BCB_CMD_NORMAL);
+		key = RKDEV_KEY_WEB;
+	} else if (rkdev_auto_web()) {
 		printf("rkweb: rkweb_auto=1，开机直接进网页刷机\n");
 		key = RKDEV_KEY_WEB;
 	} else {

@@ -115,17 +115,25 @@ while the attachment is downloading.
 
 ## POST /api/uboot
 
-Writes a complete U-Boot image (idblock + u-boot + env) to the boot device,
-starting at offset 0.
+Writes the U-Boot payload to the boot device at the start of the `uboot`
+partition (offset 0x800000, 4 MiB). The request body carries only that slice,
+so the `security` region (4-8 MiB) and the `trust` region (12-16 MiB) are
+never touched and the ATF survives an upgrade.
 
 | name | type | meaning |
 | --- | --- | --- |
 | `keepenv` | 0/1 | default 1: leave the existing environment block untouched |
+| `keepgpt` | 0/1 | default 1: skip bytes 0-0x4400, so the protected MBR and the primary GPT are kept |
 | `verify` | 0/1 | read back every window after writing it |
 
 Request body: the whole `uboot.img`, `Content-Length` required. The target is
 always the device U-Boot booted from; the offset is 0 and the length is the
 body length.
+
+With `keepgpt=1` the first 34 sectors (protected MBR plus the primary GPT,
+which covers 0 through 0x4400) are excluded from the write, so the partition
+table survives the upgrade and the system still boots from the same layout.
+Clear it only when the image really carries its own partition table.
 
 With `keepenv=1` the environment block (at `CONFIG_ENV_OFFSET`, sized
 `CONFIG_ENV_SIZE` of this build) is skipped and the rest of the image is

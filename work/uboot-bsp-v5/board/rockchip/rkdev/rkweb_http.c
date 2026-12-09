@@ -842,9 +842,12 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 {
 	struct rkweb *w = &g_rkweb;
 	char tmp[8];
-	char skipbuf[64];
+	char skiplist[96];
+	char envspec[32] = "";
+	bool env_known = false;
 	u64 size;
 	bool keepenv = true;
+	bool keepgpt = true;
 	bool verify = true;
 	int tgt, ret;
 
@@ -879,27 +882,45 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 
 	if (q_get(query, "keepenv", tmp, sizeof(tmp)))
 		keepenv = strcmp(tmp, "0") != 0 && strcmp(tmp, "false") != 0;
+	if (q_get(query, "keepgpt", tmp, sizeof(tmp)))
+		keepgpt = strcmp(tmp, "0") != 0 && strcmp(tmp, "false") != 0;
 	if (q_get(query, "verify", tmp, sizeof(tmp)))
 		verify = strcmp(tmp, "0") != 0 && strcmp(tmp, "false") != 0;
 
-	skipbuf[0] = 0;
 #ifdef CONFIG_ENV_OFFSET
-	if (keepenv)
-		snprintf(skipbuf, sizeof(skipbuf), "0x%x:0x%x",
-			 (unsigned)CONFIG_ENV_OFFSET,
-			 (unsigned)CONFIG_ENV_SIZE);
+	snprintf(envspec, sizeof(envspec), "0x%x:0x%x",
+		 (unsigned)CONFIG_ENV_OFFSET, (unsigned)CONFIG_ENV_SIZE);
+	env_known = true;
 #endif
 
 	/* 保留 env 却不知道 env 在哪，宁可拒绝也不能把 env 冲掉 */
-	if (keepenv && !skipbuf[0]) {
+	if (keepenv && !env_known) {
 		send_error(c, 500, "environment offset unknown in this build");
 		return 0;
+	}
+
+	/*
+	 * 镜像从盘偏移 0 起写，而保护性 MBR 和 GPT 主表就在开头 34 个扇区
+	 * （0 ~ 0x4400）。把它们排除在写入范围外，分区表才不会被镜像里
+	 * 那一段覆盖，升级完系统还能按原来的分区启动。
+	 */
+	skiplist[0] = 0;
+	if (keepgpt)
+		strcpy(skiplist, "0x0:0x4400");
+	if (keepenv) {
+		if (skiplist[0])
+			strcat(skiplist, ",");
+		strcat(skiplist, envspec);
 	}
 
 	g_pend_layout = false;
 	g_pend_tgt = -1;
 
-	ret = rkweb_job_begin(tgt, 0, size, keepenv, NULL, verify);
+	/*
+	 * 只写 uboot 分区本体（设备 8 MiB 起）。以前从盘偏移 0 整段灌 16 MiB，
+	 * 镜像里 security/trust 那两段是零填充，会直接把 ATF 清零，系统起不来。
+	 */
+	ret = rkweb_job_begin(tgt, 0x800000, size, keepenv, NULL, verify);
 	if (ret) {
 		switch (ret) {
 		case -EBUSY:  send_error(c, 409, "another flash is running"); break;
@@ -913,14 +934,20 @@ static int do_uboot(struct rkweb_conn *c, const char *query)
 		return 0;
 	}
 
-	if (skipbuf[0] && rkweb_job_set_skip(skipbuf)) {
+	if (skiplist[0] && rkweb_job_set_skip(skiplist)) {
 		rkweb_job_drop();
 		send_error(c, 400, "bad skip list");
 		return 0;
 	}
+	/* 跳过区间之外再加一层保险：写前备份 GPT，写完回写 */
+	if (keepgpt && rkweb_job_keep_gpt(true)) {
+		rkweb_job_drop();
+		send_error(c, 500, "cannot back up the partition table");
+		return 0;
+	}
 
-	printf("rkweb: u-boot upgrade %s, %llu bytes, keepenv %d verify %d\n",
-	       w->tgt[tgt].id, (unsigned long long)size, keepenv, verify);
+	printf("rkweb: u-boot upgrade %s, %llu bytes, keepenv %d keepgpt %d verify %d\n",
+	       w->tgt[tgt].id, (unsigned long long)size, keepenv, keepgpt, verify);
 
 	c->body = 0;
 	c->state = ST_BODY;
@@ -1108,13 +1135,14 @@ static void handle_request(struct rkweb_conn *c)
 			const char *km = env_get("rkweb_key_mode");
 			const char *uk = env_get("rkweb_usbkb");
 			const char *pk = env_get("rkweb_pwrkey");
+			const char *rl = env_get("rkweb_reboot_loader");
 
 			snprintf(c->payload, sizeof(c->payload),
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,"
 				 "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
 				 "\"prescan\":%d,\"key_mode\":\"%s\",\"usbkb\":%d,"
-				 "\"pwrkey\":%d}",
+				 "\"pwrkey\":%d,\"reboot_loader\":%d}",
 				 (!fb || *fb != '0') ? 1 : 0,
 				 (!dh || *dh != '0') ? 1 : 0,
 				 ip ? ip : "",
@@ -1126,7 +1154,8 @@ static void handle_request(struct rkweb_conn *c)
 				 (ps && !strcmp(ps, "mmc")) ? 0 : 1,
 				 (km && *km) ? km : "web",
 				 (uk && *uk == '0') ? 0 : 1,
-				 (pk && *pk == '0') ? 0 : 1);
+				 (pk && *pk == '0') ? 0 : 1,
+				 (!rl || *rl != '0') ? 1 : 0);
 			send_json(c, 200, c->payload);
 			return;
 		}
@@ -1246,6 +1275,7 @@ static void handle_request(struct rkweb_conn *c)
 			int on = -1, dhcp = -1, saved, auto_web = -1, prescan = -1;
 			int usbkb = -1;
 			int pwrkey = -1;
+			int reboot_loader = -1;
 			char km[12] = "";
 
 			if (v)
@@ -1270,6 +1300,11 @@ static void handle_request(struct rkweb_conn *c)
 			v = strstr(query, "pwrkey=");
 			if (v)
 				pwrkey = (v[sizeof("pwrkey=") - 1] != '0');
+
+			v = strstr(query, "reboot_loader=");
+			if (v)
+				reboot_loader =
+					(v[sizeof("reboot_loader=") - 1] != '0');
 
 			if (q_get(query, "key_mode", km, sizeof(km)) && km[0]) {
 				if (strcmp(km, "web") && strcmp(km, "loader") &&
@@ -1333,6 +1368,9 @@ static void handle_request(struct rkweb_conn *c)
 				env_set("rkweb_usbkb", usbkb ? "1" : "0");
 			if (pwrkey >= 0)
 				env_set("rkweb_pwrkey", pwrkey ? "1" : "0");
+			if (reboot_loader >= 0)
+				env_set("rkweb_reboot_loader",
+					reboot_loader ? "1" : "0");
 			if (order[0])
 				env_set("rkweb_order", order);
 			if (dhcp == 0) {
@@ -1355,7 +1393,7 @@ static void handle_request(struct rkweb_conn *c)
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,\"ip\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
 				 "\"prescan\":%d,\"key_mode\":\"%s\","
-				 "\"usbkb\":%d,\"pwrkey\":%d,\"saved\":%d}",
+				 "\"usbkb\":%d,\"pwrkey\":%d,\"reboot_loader\":%d,\"saved\":%d}",
 				 (env_get("rkweb_boot_fallback") &&
 				  !strcmp(env_get("rkweb_boot_fallback"), "0")) ? 0 : 1,
 				 (env_get("rkweb_dhcp") &&
@@ -1378,6 +1416,9 @@ static void handle_request(struct rkweb_conn *c)
 				  !strcmp(env_get("rkweb_usbkb"), "0")) ? 0 : 1,
 				 (env_get("rkweb_pwrkey") &&
 				  !strcmp(env_get("rkweb_pwrkey"), "0")) ? 0 : 1,
+				 (env_get("rkweb_reboot_loader") &&
+				  !strcmp(env_get("rkweb_reboot_loader"), "0")) ?
+				 0 : 1,
 				 saved);
 			send_json(c, 200, c->payload);
 			return;

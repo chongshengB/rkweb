@@ -174,7 +174,8 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
     <div class="card">
       <label>U-Boot 镜像</label>
       <input type="file" id="ufile" accept=".img,.bin">
-      <div class="hint" id="uhint">选择整份 uboot.img（例如 16 MiB），从设备偏移 0 开始写。</div>
+      <div class="hint" id="uhint">选择整份固件或 uboot.img（16 MiB 整段或 4 MiB 本体都行）。只把里面的 uboot 段写到设备 8～12 MiB 的 uboot 分区，security 和 trust 一律不碰。</div>
+      <div class="chk"><input type="checkbox" id="ukeepgpt" checked><label for="ukeepgpt">保留当前设备分区表（跳过 GPT 区 0～0x4400，不覆盖分区表）</label></div>
       <div class="chk"><input type="checkbox" id="ukeep" checked><label for="ukeep">保留现有的 U-Boot 环境参数（跳过 env 区，不覆盖已保存的启动参数）</label></div>
       <div class="chk"><input type="checkbox" id="uverify" checked><label for="uverify">写入后回读校验</label></div>
       <div style="display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap">
@@ -241,6 +242,11 @@ button.ghost{background:#fff;border-color:#cbd2dc;color:#374151}
         <input type="checkbox" id="pwrkey" checked>
         <label for="pwrkey">长按电源键 2 秒进网页刷机<br>
           <span class="hint" style="margin:0">开机等键的 3 秒里按住电源键不放满 2 秒就进网页；按一下就松不算，照常按下面的启动顺序启动。板上有独立 loader 键的，那颗键还是按一下就走。</span></label>
+      </div>
+      <div class="chk">
+        <input type="checkbox" id="rloader" checked>
+        <label for="rloader">接管 reboot loader 命令<br>
+          <span class="hint" style="margin:0">打开后，在 Android 或其它系统里执行 <code>reboot loader</code>，重启就直接进网页刷机；关闭则交给系统原来的逻辑处理。</span></label>
       </div>
       <div class="chk" style="margin-top:14px">
         <input type="checkbox" id="fallback" checked>
@@ -1532,6 +1538,7 @@ function uBusy(on) {
   el('uabort').disabled = !on;
   el('ufile').disabled = on;
   el('ukeep').disabled = on;
+  el('ukeepgpt').disabled = on;
   el('uverify').disabled = on;
 }
 
@@ -1540,20 +1547,32 @@ function uStart() {
   if (!f) { uLog('请先选择 uboot.img'); return; }
 
   const keep = el('ukeep').checked;
+  const keepgpt = el('ukeepgpt').checked;
+
+  /*
+   * 只把 uboot 分区本体发上去：16 MiB 的整段固件切出 8～12 MiB，
+   * 4 MiB 以内的 uboot.img 直接用。这样后端只需要往设备 8 MiB 写，
+   * security(4～8 MiB) 和 trust(12～16 MiB) 永远不会被镜像里的零填充冲掉。
+   */
+  const isFull = f.size >= 16 * 1024 * 1024;
+  const base = isFull ? 8 * 1024 * 1024 : 0;
+  const len = isFull ? 4 * 1024 * 1024 : Math.min(f.size, 4 * 1024 * 1024);
+  const blob = f.slice(base, base + len);
   const t = targets.find((x) => x.self) || null;
   const dev = t ? t.label : '当前启动盘';
   const what = keep
-    ? `${f.name}（${fmt(f.size)}）→ ${dev} 偏移 0，保留现有 env`
-    : `${f.name}（${fmt(f.size)}）→ ${dev} 偏移 0，整片覆盖\n现有的 U-Boot 环境参数会被镜像里的内容替换`;
+    ? `${f.name}（${fmt(f.size)}）→ ${dev} uboot 分区（8～12 MiB），保留现有 env`
+    : `${f.name}（${fmt(f.size)}）→ ${dev} uboot 分区（8～12 MiB），整片覆盖\n现有的 U-Boot 环境参数会被镜像里的内容替换`;
   if (!confirm(`刷入 ${what}？\n写入过程中断电可能让板子起不来，请勿断电。`)) return;
 
   const q = new URLSearchParams({
     keepenv: keep ? '1' : '0',
+    keepgpt: keepgpt ? '1' : '0',
     verify: el('uverify').checked ? '1' : '0',
   });
 
   el('ulog').textContent = '';
-  uLog(`刷入 ${f.name}（${fmt(f.size)}）@ 0${keep ? '，保留 env' : '，整片覆盖'}`);
+  uLog(`刷入 ${f.name}（${fmt(f.size)}），取 ${fmt(len)} 写到 uboot 分区${keepgpt ? '，保留分区表' : ''}${keep ? '，保留 env' : '，整片覆盖'}`);
   el('ustate').textContent = '上传中';
   uBusy(true);
   setBar('uupbar', 0);
@@ -1602,7 +1621,7 @@ function uStart() {
     el('ustate').textContent = '连接中断';
     uLog('连接中断：板卡可能仍在写入，不要断电。');
   };
-  uxhr.send(f);
+  uxhr.send(blob);
   uStartPoll();
 }
 
@@ -1778,6 +1797,7 @@ async function loadBoot() {
   el('scanmmc').checked = s.prescan === 0;
   el('usbkb').checked = s.usbkb !== 0;
   el('pwrkey').checked = s.pwrkey !== 0;
+  el('rloader').checked = s.reboot_loader !== 0;
   el('fallback').checked = s.boot_fallback !== 0;
   el('keymode').value = (s.key_mode === 'loader' || s.key_mode === 'rom')
     ? s.key_mode : 'web';
@@ -1807,6 +1827,7 @@ async function saveBoot() {
     prescan: el('scanmmc').checked ? '0' : '1',
     usbkb: el('usbkb').checked ? '1' : '0',
     pwrkey: el('pwrkey').checked ? '1' : '0',
+    reboot_loader: el('rloader').checked ? '1' : '0',
     boot_fallback: el('fallback').checked ? '1' : '0',
     key_mode: el('keymode').value,
     order: bootOrder.join(','),

@@ -87,6 +87,9 @@ struct rkweb_job {
 	ulong start_ms;
 	ulong io_ms;
 	u64 feeds;
+	/* 写 uboot 前备份的 GPT 头部，写完回写 */
+	bool keepgpt;
+	u8 *gptbak;
 	/* 本次作业显式指定的保留区间（优先于 DT 的保护区） */
 	int nskip;
 	u64 skip_off[RKWEB_SKIP_MAX];
@@ -192,6 +195,8 @@ unsigned long rkweb_ram_mb(void);
 int rkweb_job_begin(int tgt, u64 offset, u64 size, bool preserve,
 		    const u8 *sha, bool verify);
 int rkweb_job_set_skip(const char *spec);
+/* 备份盘头 34 个扇区（MBR+GPT 主表），作业结束时回写 */
+int rkweb_job_keep_gpt(bool on);
 int rkweb_job_set_segments(const char *spec);
 int rkweb_job_push(const u8 *buf, u32 len);
 int rkweb_job_end(void);
