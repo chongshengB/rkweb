@@ -2492,8 +2492,11 @@ static int rockchip_display_probe(struct udevice *dev)
 	{
 		const char *hdmi = env_get("rkweb_hdmi");
 
+		/* 默认点屏；rkweb_hdmi=0 时全程不初始化，交给内核独占（排查用） */
 		if (!hdmi || hdmi[0] != '0')
 			rockchip_vidconsole_display(dev);
+		else
+			printf("rkweb: rkweb_hdmi=0, display stays untouched\n");
 	}
 	video_set_flush_dcache(dev, true);
 #endif
@@ -2525,9 +2528,38 @@ void rockchip_display_fixup(void *blob)
 			if (s->is_init) {
 				ret = load_bmp_logo(&s->logo, s->klogo_name);
 				if (ret < 0) {
-					s->is_klogo_valid = false;
-					printf("VP%d fail to load kernel logo\n",
-					       s->crtc_state.crtc_id);
+					/*
+					 * 没开 CONFIG_ROCKCHIP_RESOURCE_IMAGE、拿不到
+					 * kernel logo bmp 的情况。vidconsole 已经把画面
+					 * 写进 U-Boot 的 framebuffer，而这块 fb 正好在
+					 * drm-logo 预留区的起点上，直接把它当 kernel logo：
+					 * 内核按 logo,offset/width/height/bpp 认领同一块
+					 * 显存、沿用同一套时序，不再二次 modeset。
+					 */
+					if (s->vidcon_fb_addr) {
+						s->logo.mem = (char *)s->vidcon_fb_addr;
+						s->logo.offset = 0;
+						s->logo.ymirror = false;
+						s->logo.bpp = 32;
+#ifdef CONFIG_ROCKCHIP_VIDCONSOLE
+						s->logo.width =
+							CONFIG_ROCKCHIP_VIDCONSOLE_WIDTH ?
+							CONFIG_ROCKCHIP_VIDCONSOLE_WIDTH :
+							s->conn_state.mode.crtc_hdisplay;
+						s->logo.height =
+							CONFIG_ROCKCHIP_VIDCONSOLE_HEIGHT ?
+							CONFIG_ROCKCHIP_VIDCONSOLE_HEIGHT :
+							s->conn_state.mode.crtc_vdisplay;
+#else
+						s->logo.width = s->conn_state.mode.crtc_hdisplay;
+						s->logo.height = s->conn_state.mode.crtc_vdisplay;
+#endif
+						s->is_klogo_valid = true;
+					} else {
+						s->is_klogo_valid = false;
+						printf("VP%d fail to load kernel logo\n",
+						       s->crtc_state.crtc_id);
+					}
 				} else {
 					s->is_klogo_valid = true;
 				}

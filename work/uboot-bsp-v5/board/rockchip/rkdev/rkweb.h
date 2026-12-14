@@ -174,12 +174,18 @@ extern const int rkdev_boot_nclasses;
 void rkweb_log(const char *fmt, ...);
 void rkweb_touch(void);
 int rkweb_serve(void);
+/* 开机网络魔术包：监听 UDP 广播 RKWEB1，收到返回 1 */
+int rkweb_magic_listen(ulong timeout_ms);
+/* 命中的启动项：web/mmc1/mmc0/usb/nvme/scsi；未命中返回 NULL */
+const char *rkweb_magic_command(void);
 
 /* rkweb_fb.c */
 void rkweb_fb_init(void);
 void rkweb_fb_off(void);
 void rkweb_fb_show(const char *title, const char *l1, const char *l2,
 		   const char *l3);
+void rkweb_fb_menu(const char *title, const char *const *items, int n,
+		   int sel, const char *hint);
 
 /* rkweb_target.c */
 void rkweb_target_scan(const char *only);

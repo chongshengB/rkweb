@@ -1136,13 +1136,14 @@ static void handle_request(struct rkweb_conn *c)
 			const char *uk = env_get("rkweb_usbkb");
 			const char *pk = env_get("rkweb_pwrkey");
 			const char *rl = env_get("rkweb_reboot_loader");
+			const char *nb = env_get("rkweb_netboot");
 
 			snprintf(c->payload, sizeof(c->payload),
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,"
 				 "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
 				 "\"prescan\":%d,\"key_mode\":\"%s\",\"usbkb\":%d,"
-				 "\"pwrkey\":%d,\"reboot_loader\":%d}",
+				 "\"pwrkey\":%d,\"reboot_loader\":%d,\"netboot\":%d}",
 				 (!fb || *fb != '0') ? 1 : 0,
 				 (!dh || *dh != '0') ? 1 : 0,
 				 ip ? ip : "",
@@ -1155,7 +1156,8 @@ static void handle_request(struct rkweb_conn *c)
 				 (km && *km) ? km : "web",
 				 (uk && *uk == '0') ? 0 : 1,
 				 (pk && *pk == '0') ? 0 : 1,
-				 (!rl || *rl != '0') ? 1 : 0);
+				 (!rl || *rl != '0') ? 1 : 0,
+				 (!nb || *nb != '0') ? 1 : 0);
 			send_json(c, 200, c->payload);
 			return;
 		}
@@ -1276,6 +1278,7 @@ static void handle_request(struct rkweb_conn *c)
 			int usbkb = -1;
 			int pwrkey = -1;
 			int reboot_loader = -1;
+			int netboot = -1;
 			char km[12] = "";
 
 			if (v)
@@ -1306,9 +1309,14 @@ static void handle_request(struct rkweb_conn *c)
 				reboot_loader =
 					(v[sizeof("reboot_loader=") - 1] != '0');
 
+			v = strstr(query, "netboot=");
+			if (v)
+				netboot =
+					(v[sizeof("netboot=") - 1] != '0');
+
 			if (q_get(query, "key_mode", km, sizeof(km)) && km[0]) {
 				if (strcmp(km, "web") && strcmp(km, "loader") &&
-				    strcmp(km, "rom")) {
+				    strcmp(km, "rom") && strcmp(km, "menu")) {
 					send_error(c, 400, "bad key_mode");
 					return;
 				}
@@ -1371,6 +1379,9 @@ static void handle_request(struct rkweb_conn *c)
 			if (reboot_loader >= 0)
 				env_set("rkweb_reboot_loader",
 					reboot_loader ? "1" : "0");
+			if (netboot >= 0)
+				env_set("rkweb_netboot",
+					netboot ? "1" : "0");
 			if (order[0])
 				env_set("rkweb_order", order);
 			if (dhcp == 0) {
@@ -1393,7 +1404,7 @@ static void handle_request(struct rkweb_conn *c)
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,\"ip\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
 				 "\"prescan\":%d,\"key_mode\":\"%s\","
-				 "\"usbkb\":%d,\"pwrkey\":%d,\"reboot_loader\":%d,\"saved\":%d}",
+				 "\"usbkb\":%d,\"pwrkey\":%d,\"reboot_loader\":%d,\"netboot\":%d,\"saved\":%d}",
 				 (env_get("rkweb_boot_fallback") &&
 				  !strcmp(env_get("rkweb_boot_fallback"), "0")) ? 0 : 1,
 				 (env_get("rkweb_dhcp") &&
@@ -1418,6 +1429,9 @@ static void handle_request(struct rkweb_conn *c)
 				  !strcmp(env_get("rkweb_pwrkey"), "0")) ? 0 : 1,
 				 (env_get("rkweb_reboot_loader") &&
 				  !strcmp(env_get("rkweb_reboot_loader"), "0")) ?
+				 0 : 1,
+				 (env_get("rkweb_netboot") &&
+				  !strcmp(env_get("rkweb_netboot"), "0")) ?
 				 0 : 1,
 				 saved);
 			send_json(c, 200, c->payload);

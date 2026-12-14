@@ -34,6 +34,7 @@ DECLARE_GLOBAL_DATA_PTR;
 
 #define RKDEV_WAIT_MS		3000
 #define RKDEV_PWRKEY_HOLD_MS	2000
+#define RKDEV_MENU_CONFIRM_MS	1000	/* 菜单里按住这么久算确认 */
 #define RKDEV_BOOT_PART		"misc"
 #define RKDEV_BCB_CMD_RECOVERY	"boot-recovery"
 #define RKDEV_BCB_CMD_NORMAL	""
@@ -245,12 +246,21 @@ static int rkdev_pwrkey_state(void)
 	return dm_gpio_get_value(&desc) > 0 ? 1 : 0;
 }
 
-/* loader 键按下：按 rkweb_key_mode 决定去 web / rockusb / maskrom */
+/* 启动项菜单，定义在 rkdev_boot_class() 之后 */
+static int rkdev_boot_menu(void);
+
+/* loader 键按下：按 rkweb_key_mode 决定去 web / rockusb / maskrom / 菜单 */
 static int rkdev_loader_key(void)
 {
 	const char *km = env_get("rkweb_key_mode");
 
 	printf("rkweb: loader key pressed (mode=%s)\n", km ? km : "web");
+
+	/* rkweb_key_mode=menu：短按也直接进启动项菜单 */
+	if (km && !strcmp(km, "menu")) {
+		printf("rkweb: -> boot menu\n");
+		return rkdev_boot_menu();
+	}
 	if (km && !strcmp(km, "rom")) {
 		printf("rkweb: -> bootrom (maskrom) download\n");
 		run_command("rbrom", 0);
@@ -264,6 +274,22 @@ static int rkdev_loader_key(void)
 	return RKDEV_KEY_WEB;
 }
 #endif /* CONFIG_BUTTON */
+
+#ifdef CONFIG_USB_KEYBOARD
+/* 从 USB 键盘队列里取一个字节，最多等 ms 毫秒，超时返回 -1 */
+static int rkdev_kbd_getc(struct stdio_dev *dev, int ms)
+{
+	ulong start = get_timer(0);
+
+	while (get_timer(start) < ms) {
+		if (dev->tstc(dev))
+			return dev->getc(dev);
+		udelay(2000);
+	}
+
+	return -1;
+}
+#endif
 
 static int rkdev_poll_key(void)
 {
@@ -362,6 +388,7 @@ static int rkdev_poll_key(void)
 			/*
 			 * 板上的 volume-up 在 dts 里被改成 KEY_POWER(116)，
 			 * 避开 rockusb_download() 对 KEY_VOLUMEUP 的抢占。
+			 * 行为完全由 rkweb_key_mode 决定，长按没有额外含义。
 			 */
 			if (button_is_on(KEY_POWER))
 				return rkdev_loader_key();
@@ -373,7 +400,26 @@ static int rkdev_poll_key(void)
 		 * 调它自己的 tstc/getc。
 		 */
 		if (ksdev && ksdev->tstc(ksdev)) {
-			ksdev->getc(ksdev);
+			int k = rkdev_kbd_getc(ksdev, 5);
+
+			/*
+			 * 功能键在 usb_kbd 里是 ESC 序列：F12 = ESC [ 2 4 ~
+			 * F12 进启动项菜单，其余按键照旧直接进网页刷机。
+			 */
+			if (k == 0x1b) {
+				int b1 = rkdev_kbd_getc(ksdev, 40);
+				int b2 = rkdev_kbd_getc(ksdev, 40);
+				int b3 = rkdev_kbd_getc(ksdev, 40);
+
+				if (b1 == '[' && b2 == '2' && b3 == '4') {
+#ifdef CONFIG_BUTTON
+					/* 吃掉序列结尾的 '~' */
+					rkdev_kbd_getc(ksdev, 40);
+					printf("rkweb: usb keyboard F12 -> boot menu\n");
+					return rkdev_boot_menu();
+#endif
+				}
+			}
 			printf("rkweb: usb keyboard key -> web flasher\n");
 			return RKDEV_KEY_WEB;
 		}
@@ -399,6 +445,18 @@ static bool rkweb_boot_fallback(void)
 	const char *v = env_get("rkweb_boot_fallback");
 
 	return !v || *v != '0';
+}
+
+/*
+ * 设置项：交棒给内核时要不要把显示关掉。
+ * 默认不关 —— 走原厂 logo 无缝衔接，显示保持点亮交给内核认领。
+ * rkweb_display_handoff=0 时退回老做法（交棒前关 VOP2 + HDMI PHY）。
+ */
+static bool rkweb_display_handoff_off(void)
+{
+	const char *v = env_get("rkweb_display_handoff");
+
+	return v && *v == '0';
 }
 
 bool rkand_has_android(struct blk_desc *desc);
@@ -454,14 +512,17 @@ static void rkdev_boot_dev(struct blk_desc *desc, const char *id)
 	char cmd[48];
 
 	/*
-	 * 交棒之前先把 rkweb 自己点起来的大屏关掉。
+	 * 默认交棒策略：显示保持点亮，交给内核自己认领。
 	 *
-	 * 我们只把 HDMI 点到"能画字"，VOP2 的 dclk 和 HDMI PHY 的 PLL 都
-	 * 留在半开状态；内核 vop2/dw-hdmi-qp 重新初始化时读寄存器直接被
-	 * 总线打回 SError（Asynchronous SError Interrupt @ regmap_mmio_read32le
-	 * <- vop2_initial），表现为黑屏 + panic。关干净再走。
+	 * board_fdt_fixup() -> rockchip_display_fixup() 会把 logo,offset /
+	 * logo,width / logo,height / video,* 写进内核 DTB，并把 U-Boot 的
+	 * framebuffer 登记成 drm-logo 预留区；内核 rockchip_drm_logo 认领后
+	 * 用 vop2 loader_protect 保住当前时序，不做二次 modeset。
+	 *
+	 * 想退回"交棒前把 VOP2 / HDMI PHY 全关掉"的老做法：rkweb_display_handoff=0
 	 */
-	rkweb_fb_off();
+	if (rkweb_display_handoff_off())
+		rkweb_fb_off();
 
 	if (mmc0 && rkand_disk_is_android()) {
 		rkdev_bcb_write(RKDEV_BCB_CMD_NORMAL);
@@ -544,6 +605,112 @@ static void rkdev_boot_flow(void)
 	}
 }
 
+#ifdef CONFIG_BUTTON
+/*
+ * 等一次按键事件：0 = 短按（按下后松开），1 = 长按到确认阈值。
+ * 用的是板上 loader 键，adc-keys 里按键码被改成 KEY_POWER 的那颗。
+ */
+static int rkdev_menu_wait_key(void)
+{
+	ulong start = 0;
+	int down = 0;
+#ifdef CONFIG_USB_KEYBOARD
+	static struct stdio_dev *kbd;
+#endif
+
+	for (;;) {
+#ifdef CONFIG_USB_KEYBOARD
+		if (!kbd)
+			kbd = stdio_get_by_name("usbkbd");
+		if (kbd && kbd->tstc(kbd)) {
+			int k = kbd->getc(kbd);
+
+			/* 回车当确认，其它任何键当"下一个" */
+			return (k == '\r' || k == '\n') ? 1 : 0;
+		}
+#endif
+		if (button_is_on(KEY_POWER)) {
+			if (!down) {
+				down = 1;
+				start = get_timer(0);
+			} else if (get_timer(0) - start >= RKDEV_MENU_CONFIRM_MS) {
+				/* 松手再返回，免得一键连发 */
+				while (button_is_on(KEY_POWER))
+					udelay(20000);
+				return 1;
+			}
+		} else if (down) {
+			return 0;
+		}
+		udelay(20000);
+	}
+}
+
+/*
+ * 启动项菜单：短按换下一项，长按确认。
+ *
+ * 选 Web flasher 直接返回 RKDEV_KEY_WEB；其余项和正常启动流程走同一条
+ * rkdev_boot_class()，安卓盘照样过 BCB 和 TEE/AVB 处理。起不来才回到
+ * 菜单，屏幕上会先闪一下 BOOT FAILED。
+ */
+static int rkdev_boot_menu(void)
+{
+	static const char *const items[] = {
+		"TF card",
+		"eMMC",
+		"USB",
+		"NVMe",
+		"SATA",
+		"Web flasher",
+	};
+	static const char *const ids[] = {
+		"mmc1", "mmc0", "usb", "nvme", "scsi", NULL,
+	};
+	const int n = ARRAY_SIZE(items);
+	int sel = 0;
+
+	printf("rkweb: boot menu up, tap = next, hold %d ms = boot\n",
+	       RKDEV_MENU_CONFIRM_MS);
+
+	rkweb_fb_init();
+
+	/* 进来时 loader 键还按着，先等它松开，否则第一轮就被当成确认 */
+	while (button_is_on(KEY_POWER))
+		udelay(20000);
+
+	for (;;) {
+		rkweb_fb_menu("BOOT MENU", items, n, sel,
+			      "tap: next   hold 1s: boot");
+
+		if (!rkdev_menu_wait_key()) {
+			sel = (sel + 1) % n;
+			printf("rkweb: boot menu -> %s\n", items[sel]);
+			continue;
+		}
+
+		printf("rkweb: boot menu select %s\n", items[sel]);
+		if (!ids[sel])
+			return RKDEV_KEY_WEB;
+
+		rkweb_fb_show("BOOTING", items[sel], "", "");
+		{
+			const struct rkdev_cls *c = rkdev_cls_find(ids[sel]);
+			const char *want = ids[sel];
+
+			if (c) {
+				if (strlen(want) <= strlen(c->name))
+					want = NULL;
+				rkdev_boot_class(c, want);
+			}
+		}
+
+		/* 走回来就是没起来 */
+		rkweb_fb_show("BOOT FAILED", items[sel], "", "");
+		mdelay(1500);
+	}
+}
+#endif /* CONFIG_BUTTON */
+
 /* 网页「直接启动」：只试指定的这一个目标，失败就退回刷机界面 */
 void rkdev_boot_target(const char *id)
 {
@@ -565,6 +732,40 @@ void rkdev_boot_target(const char *id)
 	rkdev_boot_dev(desc, id);
 }
 
+/*
+ * 网络魔术包指定启动项：和启动菜单选中后走同一条 rkdev_boot_class()，
+ * 安卓盘照样过 BCB/TEE/AVB。成功不返回，失败才落回默认启动顺序。
+ * id: mmc1=TF 卡, mmc0=eMMC, usb/nvme/scsi=对应接口。
+ */
+static void rkdev_boot_id(const char *id)
+{
+	const struct rkdev_cls *c = rkdev_cls_find(id);
+	const char *want = id;
+
+	if (!c) {
+		printf("rkweb: magic boot: unknown target '%s'\n", id);
+		return;
+	}
+	if (strlen(want) <= strlen(c->name))
+		want = NULL;
+	rkdev_boot_class(c, want);
+}
+
+static const char *rkdev_boot_label(const char *id)
+{
+	if (!strcmp(id, "mmc1"))
+		return "TF card";
+	if (!strcmp(id, "mmc0"))
+		return "eMMC";
+	if (!strcmp(id, "usb"))
+		return "USB";
+	if (!strcmp(id, "nvme"))
+		return "NVMe";
+	if (!strcmp(id, "scsi"))
+		return "SATA";
+	return id;
+}
+
 /* 设置页：开机直接进网页刷机 */
 static bool rkdev_auto_web(void)
 {
@@ -575,6 +776,31 @@ static bool rkdev_auto_web(void)
 	 * env 掉失 / 全新板默认走启动流程，系统起不来会 fallback 回刷机页。
 	 */
 	return v && *v == '1';
+}
+
+/*
+ * 开机网络魔术包：默认开启，rkweb_netboot=0 关闭。
+ * 监听时长由 rkweb_netwait 控制（毫秒，默认 8000，夹在 1~30s）。
+ */
+static bool rkdev_netboot_on(void)
+{
+	const char *v = env_get("rkweb_netboot");
+
+	return !v || *v != '0';
+}
+
+static ulong rkdev_netwait_ms(void)
+{
+	const char *v = env_get("rkweb_netwait");
+	ulong ms = 8000;
+
+	if (v && *v)
+		ms = simple_strtoul(v, NULL, 10);
+	if (ms < 1000)
+		ms = 1000;
+	if (ms > 30000)
+		ms = 30000;
+	return ms;
 }
 
 static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
@@ -604,6 +830,51 @@ static int do_rkdevboot(struct cmd_tbl *cmdtp, int flag, int argc,
 		key = RKDEV_KEY_WEB;
 	} else {
 		key = rkdev_poll_key();
+	}
+
+	/*
+	 * 按键窗口没触发时，再加载网口听一会儿网络魔术广播：
+	 * Windows 端发 UDP 广播 RKWEB1 到 7777，收到就进网页刷机。
+	 * 没收到就照常走启动顺序，不影响正常开机。
+	 */
+	if (key != RKDEV_KEY_WEB && rkdev_netboot_on()) {
+		ulong wait = rkdev_netwait_ms();
+		const char *mcmd;
+
+		printf("rkweb: network magic listen %lu ms (UDP 7777)\n", wait);
+		rkweb_fb_init();
+		rkweb_fb_show("NETWORK BOOT",
+			      "Waiting for magic broadcast ...",
+			      "Send RKWEB2:<cmd> to UDP 7777",
+			      "Boot normally after timeout");
+		if (rkweb_magic_listen(wait)) {
+			mcmd = rkweb_magic_command();
+			if (mcmd && !strcmp(mcmd, "web")) {
+				key = RKDEV_KEY_WEB;
+				rkweb_fb_show("MAGIC PACKET",
+					      "Entering web flasher ...",
+					      "", "");
+			} else if (mcmd) {
+				printf("rkweb: magic boot -> %s\n", mcmd);
+				rkweb_fb_show("MAGIC BOOT",
+					      rkdev_boot_label(mcmd),
+					      "Booting from selected device ...",
+					      "");
+				rkdev_boot_id(mcmd);
+				/* 没起来才会走到这：提示后落回默认启动顺序 */
+				rkweb_fb_show("BOOT FAILED",
+					      rkdev_boot_label(mcmd),
+					      "Fallback to boot order ...",
+					      "");
+				mdelay(1500);
+			} else {
+				key = RKDEV_KEY_WEB;
+			}
+		} else {
+			rkweb_fb_show("BOOTING",
+				      "No magic packet, continue boot ...",
+				      "", "");
+		}
 	}
 
 	if (key == RKDEV_KEY_WEB) {
