@@ -947,6 +947,10 @@ int nvme_init(struct udevice *udev)
 	ndev->udev = udev;
 	nvme_gdev = ndev;
 	INIT_LIST_HEAD(&ndev->namespaces);
+	if (!ndev->bar) {
+		printf("nvme: %s has no mapped BAR, skip\n", udev->name);
+		return -ENODEV;
+	}
 	if (readl(&ndev->bar->csts) == -1) {
 		ret = -ENODEV;
 		printf("Error: %s: Out of memory!\n", udev->name);

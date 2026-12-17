@@ -219,6 +219,26 @@ void rkweb_target_scan(const char *only)
 				       bus->name, pr);
 			}
 			printf("rkweb: pci dev(s) %d\n", npci);
+
+			/* dump PCI windows for BAR mapping diagnostics */
+			for (uclass_first_device(UCLASS_PCI, &bus); bus;
+			     uclass_next_device(&bus)) {
+				struct pci_controller *hose = dev_get_uclass_priv(bus);
+				int ri;
+
+				if (!hose)
+					continue;
+				for (ri = 0; ri < hose->region_count; ri++) {
+					struct pci_region *r = &hose->regions[ri];
+					const char *t =
+						(r->flags & PCI_REGION_IO) ? "io" :
+						(r->flags & PCI_REGION_PREFETCH) ? "mem-pf" : "mem";
+					printf("rkweb: %s region%d [%s] bus 0x%llx phys 0x%llx "
+					       "size 0x%llx\n", bus->name, ri, t,
+					       (u64)r->bus_start, (u64)r->phys_start,
+					       (u64)r->size);
+				}
+			}
 		}
 #endif
 		if (!ifaces[i].probe)
