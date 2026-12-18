@@ -55,7 +55,7 @@
 		usbeth_pwr     { gpios = <&gpio1 RK_PD2 GPIO_ACTIVE_HIGH>; };
 		vcc5v0_host    { gpios = <&gpio1 RK_PC4 GPIO_ACTIVE_HIGH>; };
 		hdmi_power     { gpios = <&gpio0 RK_PD0 GPIO_ACTIVE_HIGH>; };
-		hub20_rst      { gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_HIGH>; };
+		hub20_rst      { gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_LOW>; };
 		usb300_rst     { gpios = <&gpio1 RK_PB7 GPIO_ACTIVE_LOW>; };
 		usb301_rst     { gpios = <&gpio1 RK_PD7 GPIO_ACTIVE_LOW>; };
 		usb304_pwr     { gpios = <&gpio1 RK_PB3 GPIO_ACTIVE_HIGH>; };
@@ -181,6 +181,18 @@
  * 电源/supply 关联全部删掉，VBUS 只由 easyaccess 驱动拉 GPIO，
  * 避免 usb reset 时 regulator 把电关掉。
  */
+&usbdrd3_0 {
+	status = "okay";
+};
+
+&usbdrd_dwc3_0 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&u2phy0_otg>;
+	phy-names = "usb2-phy";
+	status = "okay";
+};
+
 &usbdrd3_1 {
 	status = "disabled";
 };
@@ -216,6 +228,11 @@
 
 &u2phy0_otg {
 	/delete-property/ vbus-supply;
+	/* 原厂 OTG 口：固定 peripheral、高速，只用 USB2 OTG PHY，无 Type-C 角色切换 */
+	rockchip,vbus-always-on;
+	rockchip,typec-vbus-det;
+	rockchip,sel-pipe-phystatus;
+	status = "okay";
 };
 
 &u2phy1_otg {
@@ -238,7 +255,7 @@
 &u2phy2_host { bootph-all; };
 &u2phy3 { bootph-all; };
 &u2phy3_host { bootph-all; };
-&usbdp_phy0 { bootph-all; };
+&usbdp_phy0 { status = "disabled"; };
 &usbdp_phy1 { bootph-all; };
 
 /* ---- rkweb: 保持 DHCP，不写 address ---- */

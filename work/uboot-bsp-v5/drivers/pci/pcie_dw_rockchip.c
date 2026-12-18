@@ -898,7 +898,13 @@ static int rockchip_pcie_probe(struct udevice *dev)
 			priv->io.bus_start  = hose->regions[ret].bus_start;  /* IO_bus_addr */
 			priv->io.size       = hose->regions[ret].size;      /* IO size */
 		} else if (hose->regions[ret].flags == PCI_REGION_MEM) {
-			if (upper_32_bits(hose->regions[ret].bus_start)) {/* MEM64 base */
+			/*
+			 * 64-bit 窗口按物理地址高位判断：DTS 里 MEM64 段的
+			 * bus 地址可能落在 32 位区间（bus 0x40000000，phys
+			 * 0xa00000000），按 bus 高位会被误归到 MEM32 槽，把
+			 * 真正的 MEM32 窗口覆盖掉。
+			 */
+			if (upper_32_bits(hose->regions[ret].phys_start)) {/* MEM64 base */
 				priv->mem64.phys_start = hose->regions[ret].phys_start;
 				priv->mem64.bus_start  = hose->regions[ret].bus_start;
 				priv->mem64.size       = hose->regions[ret].size;
