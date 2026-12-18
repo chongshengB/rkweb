@@ -261,17 +261,21 @@ void rkweb_target_scan(const char *only)
 			int k, idnum = desc->devnum;
 
 			/*
-			 * 去重键是「父设备指针 + devnum + hwpart」。多个 U 盘在 DM 里
-			 * 都叫 usb_mass_storage，每个盘的第一 LUN devnum 也都是 0，
-			 * 按父设备名去重会把第二个及以后的 U 盘全部当成重复丢掉。
+			 * 去重键：MMC 的 devnum 是控制器序号、每个控制器唯一，按
+			 * devnum+hwpart 判重即可（同一控制器在 DM 里可能出现两个
+			 * 设备实例）；USB/NVMe/SCSI 的 devnum 每块盘都从 0 起，仍需
+			 * 带上父设备指针，避免把第二块及以后的盘误判成重复。
 			 */
-			for (k = 0; k < nseen; k++)
-				if (seen[k].parent == pdev &&
-					seen[k].devnum == desc->devnum &&
-					seen[k].hwpart == desc->hwpart) {
+			for (k = 0; k < nseen; k++) {
+				if (seen[k].devnum != desc->devnum ||
+					seen[k].hwpart != desc->hwpart)
+					continue;
+				if (desc->uclass_id == UCLASS_MMC ||
+					seen[k].parent == pdev) {
 					dup = true;
 					break;
 				}
+			}
 
 			/*
 			 * 生成唯一 id。devnum 不保证跨设备唯一：NVMe 每块盘的命名空间号
@@ -300,8 +304,8 @@ void rkweb_target_scan(const char *only)
 					usb_seq = idnum + 1;
 			}
 
-			printf("rkweb: blk %s parent %s devnum %d lba %llu hwpart %d%s\n",
-			       dev->name, pname, desc->devnum,
+			printf("rkweb: blk %s dev=%p parent %s(%p) devnum %d lba %llu hwpart %d%s\n",
+			       dev->name, dev, pname, pdev, desc->devnum,
 			       (unsigned long long)desc->lba, desc->hwpart,
 			       dup ? " (duplicate, ignored)" : "");
 
