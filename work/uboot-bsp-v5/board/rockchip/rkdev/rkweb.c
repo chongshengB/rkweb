@@ -760,12 +760,12 @@ int rkweb_serve(void)
 	 */
 	{
 		/*
-		 * rkweb_prescan=mmc：进页面时只枚举 eMMC/TF，跳过 pci enum 和
+		 * 未设置或 rkweb_prescan=mmc：进页面时只枚举 eMMC/TF，跳过 pci enum 和
 		 * usb reset 那段等待；要 U 盘/NVMe/SATA 时网页上点“重新扫描设备”。
 		 */
 		const char *ps = env_get("rkweb_prescan");
 
-		rkweb_target_scan((ps && !strcmp(ps, "mmc")) ? "mmc" : NULL);
+		rkweb_target_scan((!ps || !strcmp(ps, "mmc")) ? "mmc" : NULL);
 	}
 	/* usb reset 结束时 phy 会关 VBUS，扫完再拉一次 */
 	rkweb_usb_vbus_refresh();
