@@ -4,6 +4,7 @@
  */
 
 #include <dm.h>
+#include <dm/device.h>
 #include <dm/device-internal.h>
 #include <dm/lists.h>
 #include <dm/uclass.h>
@@ -70,14 +71,42 @@ static bool rkweb_type_enabled(const char *name)
 }
 
 /*
+ * env rkweb_scan：逗号分隔允许枚举的接口类（mmc,usb,nvme,scsi,sata），
+ * 网页上勾选用。未设置时回退 DT targets 解析出的 w->type[]。
+ * 返回 true 表示该类本次允许枚举。
+ */
+static bool rkweb_scan_enabled(const char *name)
+{
+	const char *env = env_get("rkweb_scan");
+	char buf[48];
+	char *tok;
+
+	/* env 未定义：回退 DT targets 解析出的 w->type[] */
+	if (!env)
+		return rkweb_type_enabled(name);
+
+	strlcpy(buf, env, sizeof(buf));
+	tok = strtok(buf, ",");
+	while (tok) {
+		while (*tok == ' ')
+			tok++;
+		if (!strcmp(tok, name))
+			return true;
+		tok = strtok(NULL, ",");
+	}
+	/* env 已定义但为空（全不勾选）：所有接口都跳过 */
+	return false;
+}
+
+/*
  * only 非空时只枚举这一种接口（进页面只扫 eMMC/TF 用），
- * 否则按 DT 的 targets 列表 / 默认那几种。
+ * 否则按 DT 的 targets 列表 / env rkweb_scan 过滤。
  */
 static bool rkweb_scan_want(const char *name, const char *only)
 {
 	if (only)
 		return !strcmp(name, only);
-	return rkweb_type_enabled(name);
+	return rkweb_scan_enabled(name);
 }
 
 static void rkweb_target_add(struct rkweb_target *t, struct blk_desc *desc,
@@ -161,6 +190,9 @@ void rkweb_target_scan(const char *only)
 		struct udevice *parent;
 		int devnum;
 		int hwpart;
+		u16 vendor;	/* PCI vid，非 PCI 类为 0 */
+		u16 device;	/* PCI did，非 PCI 类为 0 */
+		u64 bytes;	/* 容量，PCI 兜底去重指纹 */
 	} seen[RKWEB_MAX_TARGETS];
 	int i, nseen = 0, usb_seq = 0;
 
@@ -201,11 +233,26 @@ void rkweb_target_scan(const char *only)
 					continue;
 				}
 				dev = NULL;
-				br = lists_bind_fdt(gd->dm_root, node, &dev,
-						    NULL, false);
-				printf("rkweb: pcie %s bind -> %d dev %s\n",
-				       ofnode_get_name(node), br,
-				       dev ? dev->name : "(null)");
+				/*
+				 * 早期 DM 全树扫描可能已经把该 pcie 节点 bind 进
+				 * uclass；lists_bind_fdt 本身不查重，再次绑定会得到
+				 * 第二个 controller，各自 post_probe 枚举一遍总线，同一
+				 * 块 NVMe 就会出现 nvme#0 / nvme#1 两个实例。先按 ofnode
+				 * 查已有设备，命中则直接复用，不再重复绑定。
+				 */
+				if (device_find_global_by_ofnode(node, &dev))
+					dev = NULL;
+				if (!dev) {
+					br = lists_bind_fdt(gd->dm_root, node, &dev,
+							    NULL, false);
+					printf("rkweb: pcie %s bind -> %d dev %s\n",
+					       ofnode_get_name(node), br,
+					       dev ? dev->name : "(null)");
+				} else {
+					br = 0;
+					printf("rkweb: pcie %s already bound: %s\n",
+					       ofnode_get_name(node), dev->name);
+				}
 				if (dev)
 					printf("rkweb: pcie %s probe -> %d\n",
 					       dev->name, device_probe(dev));
@@ -259,6 +306,27 @@ void rkweb_target_scan(const char *only)
 			const char *pname = pdev ? pdev->name : "?";
 			bool dup = false;
 			int k, idnum = desc->devnum;
+			u64 nbytes = (u64)desc->lba * desc->blksz;
+			u16 pv = 0, pd = 0;
+
+#if CONFIG_IS_ENABLED(PCI)
+			/*
+			 * NVMe 控制器本身就是 PCI child，其 parent plat 存的是
+			 * pci_child_plat。取 vid:did 作为兜底去重指纹：总线被重复
+			 * 枚举时，同一物理盘会绑成两个控制器实例（nvme#0/#1），
+			 * 父指针和 devnum 都不同，靠上面的父指针键判不出来，但
+			 * vid:did 与容量完全一致。
+			 */
+			if (desc->uclass_id == UCLASS_NVME && pdev) {
+				struct pci_child_plat *pp =
+					dev_get_parent_plat(pdev);
+
+				if (pp) {
+					pv = pp->vendor;
+					pd = pp->device;
+				}
+			}
+#endif
 
 			/*
 			 * 去重键：MMC 的 devnum 是控制器序号、每个控制器唯一，按
@@ -274,6 +342,18 @@ void rkweb_target_scan(const char *only)
 					seen[k].parent == pdev) {
 					dup = true;
 					break;
+				}
+			}
+
+			/* PCI/NVMe 兜底：同 vid:did 且容量相同，视为重复实例 */
+			if (!dup && pv) {
+				for (k = 0; k < nseen; k++) {
+					if (seen[k].vendor == pv &&
+					    seen[k].device == pd &&
+					    seen[k].bytes == nbytes) {
+						dup = true;
+						break;
+					}
 				}
 			}
 
@@ -317,6 +397,9 @@ void rkweb_target_scan(const char *only)
 				seen[nseen].parent = pdev;
 				seen[nseen].devnum = desc->devnum;
 				seen[nseen].hwpart = desc->hwpart;
+				seen[nseen].vendor = pv;
+				seen[nseen].device = pd;
+				seen[nseen].bytes = nbytes;
 				nseen++;
 			}
 

@@ -362,6 +362,12 @@ input[type=file]::file-selector-button:hover{background:#0077ed}
 .chk input{width:18px;height:18px;margin-top:1px;accent-color:var(--acc);flex:none;cursor:pointer}
 .chk label{margin:0;color:var(--fg);font-size:13.5px;line-height:1.55;cursor:pointer}
 
+/* 扫描接口勾选项：横向排列的一组小复选框 */
+.scan-opts{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:12px}
+.scan-opts .so-title{font-size:12.5px;color:var(--dim)}
+.chk-inline{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--fg);cursor:pointer}
+.chk-inline input{width:16px;height:16px;accent-color:var(--acc);cursor:pointer}
+
 /* ============ 进度条：纯系统蓝 / 完成绿，去渐变 ============ */
 .bar{
   height:8px;background:var(--fill-2);border-radius:99px;
@@ -501,6 +507,14 @@ input[type=file]::file-selector-button:hover{background:#0077ed}
         <input type="text" id="offset" value="0">
       </div>
     </div>
+    <div class="scan-opts" id="scanOpts">
+      <span class="so-title">扫描接口</span>
+      <label class="chk-inline"><input type="checkbox" id="scanMmc" checked>TF / eMMC</label>
+      <label class="chk-inline"><input type="checkbox" id="scanUsb" checked>USB</label>
+      <label class="chk-inline"><input type="checkbox" id="scanNvme" checked>NVMe</label>
+      <label class="chk-inline"><input type="checkbox" id="scanScsi" checked>SATA</label>
+    </div>
+    <div class="hint" style="margin-top:6px">取消勾选的接口在点“重新扫描设备”时跳过枚举，可节省扫描时间；设置会保存在板卡环境区。</div>
     <div class="skip" id="skip" style="margin-top:12px"></div>
     <div class="chk" id="preservewrap"><input type="checkbox" id="preserve"><label for="preserve">跳过受保护区域（勾上才保留当前 U-Boot 与环境，默认整段照写）</label></div>
     <div class="chk"><input type="checkbox" id="verify"><label for="verify">写入后回读校验（慢一倍，建议首次刷机打开）</label></div>
@@ -740,6 +754,14 @@ let xhr = null;
 let poll = null;
 let imgInfo = null;
 
+/* 扫描接口勾选项：前端类名对应后端 ifaces 类（SATA 走 scsi 扫描） */
+const SCAN_CLASSES = [
+  { k: 'mmc', id: 'scanMmc' },
+  { k: 'usb', id: 'scanUsb' },
+  { k: 'nvme', id: 'scanNvme' },
+  { k: 'scsi', id: 'scanScsi' },
+];
+
 const fmt = (n) => {
   const u = ['B', 'KiB', 'MiB', 'GiB'];
   let i = 0;
@@ -764,6 +786,25 @@ async function api(path, opts) {
   const r = await fetch(path, opts);
   const text = await r.text();
   try { return JSON.parse(text); } catch (e) { return { error: r.status, message: text }; }
+}
+
+/* 按 settings.scan（逗号分隔类名）勾选扫描接口；空串视为全开（后端默认） */
+function fillScanOpts(scanStr) {
+  const s = String(scanStr || '').split(',').map(x => x.trim()).filter(Boolean);
+  SCAN_CLASSES.forEach(c => {
+    const e = el(c.id);
+    if (e) e.checked = s.length === 0 || s.includes(c.k);
+  });
+}
+
+function collectScan() {
+  return SCAN_CLASSES.filter(c => el(c.id) && el(c.id).checked)
+    .map(c => c.k).join(',');
+}
+
+async function persistScan() {
+  const q = new URLSearchParams({ scan: collectScan() });
+  await api('/api/settings?' + q.toString(), { method: 'POST' });
 }
 
 /* ---------- 镜像 GPT 解析 ---------- */
@@ -1363,6 +1404,10 @@ function renderTargets(data) {
 }
 
 async function refresh() {
+  let set;
+  try { set = await api('/api/settings'); } catch (e) { set = null; }
+  if (set && !set.error) fillScanOpts(set.scan);
+
   let res;
   try {
     res = await fetch('/api/targets', { cache: 'no-store' });
@@ -2095,6 +2140,7 @@ function fillBootBehavior(s) {
   el('fallback').checked = s.boot_fallback !== 0;
   el('keymode').value = ['web', 'loader', 'rom', 'menu'].includes(s.key_mode)
     ? s.key_mode : 'web';
+  fillScanOpts(s.scan);
 }
 
 async function loadSettings() {
@@ -2293,6 +2339,10 @@ if (el('saveBoot')) el('saveBoot').addEventListener('click', saveBoot);
 if (el('bgo')) el('bgo').addEventListener('click', bootNow);
 if (el('rescan')) el('rescan').addEventListener('click', () => rescanDevices('flash'));
 if (el('prescan')) el('prescan').addEventListener('click', () => rescanDevices('parts'));
+SCAN_CLASSES.forEach(c => {
+  const e = el(c.id);
+  if (e) e.addEventListener('change', persistScan);
+});
 
 refresh();
 

@@ -737,6 +737,53 @@ static bool rkweb_order_clean(const char *in, char *out, int len)
 	return out[0] != 0;
 }
 
+/*
+ * 扫描接口串校验：逗号分隔，元素只能是后端 ifaces 的类名
+ * （mmc,usb,nvme,scsi,sata）。顺带去重、去空项；允许全空（全不勾选）。
+ */
+static bool rkweb_scan_clean(const char *in, char *out, int len)
+{
+	static const char *const classes[] =
+		{ "mmc", "usb", "nvme", "scsi", "sata" };
+	const char *p = in;
+	int pos = 0;
+
+	out[0] = 0;
+	while (p && *p) {
+		const char *e = strchr(p, ',');
+		int n = e ? (int)(e - p) : (int)strlen(p);
+		char tok[8];
+		bool ok = false;
+		int i;
+
+		if (n >= (int)sizeof(tok))
+			return false;
+		memcpy(tok, p, n);
+		tok[n] = 0;
+		for (i = 0; i < ARRAY_SIZE(classes); i++)
+			if (!strcmp(tok, classes[i])) {
+				ok = true;
+				break;
+			}
+		if (n > 0 && !ok)
+			return false;
+		if (n > 0 && !strstr(out, tok)) {
+			int need = pos ? n + 1 : n;
+
+			if (pos + need >= len)
+				return false;
+			if (pos)
+				out[pos++] = ',';
+			memcpy(out + pos, tok, n);
+			pos += n;
+			out[pos] = 0;
+		}
+		p = e ? e + 1 : p + strlen(p);
+	}
+
+	return true;
+}
+
 static int do_flash(struct rkweb_conn *c, const char *query)
 {
 	char id[RKWEB_ID_LEN];
@@ -1131,6 +1178,7 @@ static void handle_request(struct rkweb_conn *c)
 			const char *bt = env_get("rkweb_boot");
 			const char *au = env_get("rkweb_auto");
 			const char *od = env_get("rkweb_order");
+			const char *sc = env_get("rkweb_scan");
 			const char *ps = env_get("rkweb_prescan");
 			const char *km = env_get("rkweb_key_mode");
 			const char *uk = env_get("rkweb_usbkb");
@@ -1142,7 +1190,7 @@ static void handle_request(struct rkweb_conn *c)
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,"
 				 "\"ip\":\"%s\",\"mask\":\"%s\",\"gw\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
-				 "\"prescan\":%d,\"key_mode\":\"%s\",\"usbkb\":%d,"
+				 "\"scan\":\"%s\",\"prescan\":%d,\"key_mode\":\"%s\",\"usbkb\":%d,"
 				 "\"pwrkey\":%d,\"reboot_loader\":%d,\"netboot\":%d}",
 				 (!fb || *fb != '0') ? 1 : 0,
 				 (!dh || *dh != '0') ? 1 : 0,
@@ -1152,6 +1200,7 @@ static void handle_request(struct rkweb_conn *c)
 				 (bt && !strcmp(bt, "web")) ? "web" : "android",
 				 (au && *au == '1') ? 1 : 0,
 				 (od && *od) ? od : "mmc,usb,nvme,scsi",
+				 (sc && *sc) ? sc : "mmc,usb,nvme,scsi",
 				 (!ps || !strcmp(ps, "mmc")) ? 0 : 1,
 				 (km && *km) ? km : "web",
 				 (uk && *uk == '0') ? 0 : 1,
@@ -1274,6 +1323,8 @@ static void handle_request(struct rkweb_conn *c)
 			char ip[20] = "", mask[20] = "", gw[20] = "";
 			char boot[12] = "";
 			char order[48] = "";
+			char scan[48] = "";
+			int scan_set = 0;
 			int on = -1, dhcp = -1, saved, auto_web = -1, prescan = -1;
 			int usbkb = -1;
 			int pwrkey = -1;
@@ -1336,6 +1387,20 @@ static void handle_request(struct rkweb_conn *c)
 				order[0] = 0;
 			}
 
+			if (q_get(query, "scan", scan, sizeof(scan))) {
+				char clean[48];
+
+				if (!rkweb_scan_clean(scan, clean,
+						      sizeof(clean))) {
+					send_error(c, 400, "bad scan");
+					return;
+				}
+				strcpy(scan, clean);
+				scan_set = 1;
+			} else {
+				scan[0] = 0;
+			}
+
 			if (dhcp == 0) {
 				if (!q_get(query, "ip", ip, sizeof(ip)) ||
 				    !rkweb_ip_ok(ip)) {
@@ -1384,6 +1449,8 @@ static void handle_request(struct rkweb_conn *c)
 					netboot ? "1" : "0");
 			if (order[0])
 				env_set("rkweb_order", order);
+			if (scan_set)
+				env_set("rkweb_scan", scan);
 			if (dhcp == 0) {
 				env_set("rkweb_addr", ip);
 				env_set("rkweb_mask", mask);
@@ -1403,7 +1470,7 @@ static void handle_request(struct rkweb_conn *c)
 			snprintf(c->payload, sizeof(c->payload),
 				 "{\"boot_fallback\":%d,\"dhcp\":%d,\"ip\":\"%s\","
 				 "\"boot\":\"%s\",\"auto\":%d,\"order\":\"%s\","
-				 "\"prescan\":%d,\"key_mode\":\"%s\","
+				 "\"scan\":\"%s\",\"prescan\":%d,\"key_mode\":\"%s\","
 				 "\"usbkb\":%d,\"pwrkey\":%d,\"reboot_loader\":%d,\"netboot\":%d,\"saved\":%d}",
 				 (env_get("rkweb_boot_fallback") &&
 				  !strcmp(env_get("rkweb_boot_fallback"), "0")) ? 0 : 1,
@@ -1418,6 +1485,8 @@ static void handle_request(struct rkweb_conn *c)
 				  !strcmp(env_get("rkweb_auto"), "1")) ? 1 : 0,
 				 (env_get("rkweb_order") && *env_get("rkweb_order")) ?
 				 env_get("rkweb_order") : "mmc,usb,nvme,scsi",
+				 (env_get("rkweb_scan") && *env_get("rkweb_scan")) ?
+				 env_get("rkweb_scan") : "mmc,usb,nvme,scsi",
 				 (!env_get("rkweb_prescan") ||
 				  !strcmp(env_get("rkweb_prescan"), "mmc")) ? 0 : 1,
 				 (env_get("rkweb_key_mode") &&
