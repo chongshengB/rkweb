@@ -2,7 +2,26 @@
 
 在 U-Boot 里直接跑一个 HTTP 服务：浏览器选盘、选固件、流式写盘，不需要 Linux recovery、不需要内核、不需要 initramfs。
 
+支持引导安卓15、安卓17、armbian、飞牛等
+
 整包仍然是 U-Boot 的量级（DC-A588 现在 `u-boot.itb` 1.68 MB，加上 lwIP 与页面预计 1.9 MB 左右），不再受 16 MB 分区限制。
+
+## 功能说明图片：
+支持在电脑客户端通过网络发送中断命令实现进入web刷机、和启动任意设备。（需要其它功能可叫AI定制）win客户端源码路径：/rkweb/tools/MagicBootSender.cs （可以叫ai定制一个安卓的，这样手机发送魔术包就能控制设备从USB或者nvme启动了）
+
+<img width="586" height="682" alt="image" src="https://github.com/user-attachments/assets/9e3fb38a-24d3-4eb6-82a9-e40175f37c07" />
+<img width="899" height="517" alt="image" src="https://github.com/user-attachments/assets/16b30b0e-d24b-4935-9e44-673be03edfaa" />
+<img width="875" height="916" alt="image" src="https://github.com/user-attachments/assets/29ee23ef-ad3f-4cb8-885c-485f1c1329cb" />
+<img width="961" height="302" alt="image" src="https://github.com/user-attachments/assets/453d523c-f8e5-4a1d-8716-fe086ca8d029" />
+
+<img width="888" height="326" alt="image" src="https://github.com/user-attachments/assets/30402531-5de8-402c-9c7f-f068f30365d6" />
+
+<img width="900" height="722" alt="image" src="https://github.com/user-attachments/assets/e97598f2-e3af-4ac3-a42b-e8abb3ec537b" />
+
+<img width="920" height="595" alt="image" src="https://github.com/user-attachments/assets/bc6191b2-fd1b-4f21-9739-1a33794fc326" />
+
+<img width="911" height="495" alt="image" src="https://github.com/user-attachments/assets/d5fcfbf8-1adf-45ad-9faf-54afeed12d60" />
+
 
 ## 为什么不是 Linux recovery
 
