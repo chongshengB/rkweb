@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * AIOT3588A / rk3588_smdt_3588a_v12 (RK3588) device tree for U-Boot.
+ *
+ * 只放板级身份。SoC 节点由 arch/arm/dts/rk3588-aiot3588a-u-boot.dtsi
+ * 拉进 rk3588-base.dtsi，外设差异全部在 rk3588-aiot3588a-over.dtsi
+ * （CONFIG_DEVICE_TREE_INCLUDES，最后追加）。
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3588.dtsi"
+
+/ {
+	model = "AIOT3588A";
+	compatible = "rockchip,rk3588-cai", "rockchip,rk3588";
+
+	chosen {
+		stdout-path = "serial2:1500000n8";
+	};
+};

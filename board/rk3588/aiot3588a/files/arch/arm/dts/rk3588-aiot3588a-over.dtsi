@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * AIOT3588A / rk3588_smdt_3588a_v12 U-Boot quirks.
+ *
+ * 从内核 rk3588-aiot3588a.dts 移植刷机所需的最小硬件描述：
+ *  - GMAC1(fe1c0000) + RGMII PHY@1，tx_delay 0x43，复位 GPIO3_B7；
+ *  - eMMC HS400 ES；
+ *  - USB2/USB3 host + OTG(gadget)；
+ *  - i2c6 上的 PCA9555 扩展 IO 与 STM8S00K3 MCU（喂狗 / 防刷机掉电）；
+ *  - /smdtio：板级电源/LED GPIO，由 drivers/misc/smdtio.c 在 probe 与
+ *    misc_init_r() 各拉一次；
+ *  - /rkdev-web：U-Boot 内置 web 刷机节点；
+ *  - DSI1 21 寸 1920x1080 屏（VOP2 -> DSI1 -> 4lane RGB888），含 SOC 级
+ *    VOP/DCPHY/DSI 控制器节点（rk3588-aiot3588a-dsi.dtsi）与板级 panel /
+ *    route / 背光 / 电源 / pinctrl。
+ *
+ * 这个文件被 CONFIG_DEVICE_TREE_INCLUDES 最后追加，SoC 节点（rk3588-base.dtsi）
+ * 此时已展开，所以按 label 覆盖节点是可行的。
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+/* VOP2 / DCPHY / DSI1 控制器等 SOC 级显示节点 */
+#include "rk3588-aiot3588a-dsi.dtsi"
+
+/ {
+	aliases {
+		ethernet0 = &gmac1;
+		mmc0 = &sdhci;
+		mmc1 = &sdmmc;
+	};
+
+	/* PCA9555 / MCU / 板级供电都挂在这路 3.3V 上，U-Boot 里用一个固定 regulator
+	 * 描述即可，真机由上电时序默认打开。 */
+	vcc_3v3_s0: vcc-3v3-s0 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_3v3_s0";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* ---- DSI1 21" 屏 ---- */
+	/* 屏 3V3：原厂 v12 由 gpio1 PB3 控制，vin 接 vcc_1v8_s0 */
+	vcc3v3_lcd_n: vcc3v3-lcd0-n {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_lcd0_n";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-boot-on;
+		enable-active-high;
+		gpio = <&gpio1 RK_PB3 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc_3v3_s0>;
+	};
+
+	/* DSI1 背光：内核 dts 里 panel 指向 /backlight，PWM1 + GPIO2_PC1 使能 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm1 0 25000 0>;
+		brightness-levels = <
+			  0  20  20  21  21  22  22  23
+			 23  24  24  25  25  26  26  27
+			 27  28  28  29  29  30  30  31
+			 31  32  32  33  33  34  34  35
+			 35  36  36  37  37  38  38  39
+			 40  41  42  43  44  45  46  47
+			 48  49  50  51  52  53  54  55
+			 56  57  58  59  60  61  62  63
+			 64  65  66  67  68  69  70  71
+			 72  73  74  75  76  77  78  79
+			 80  81  82  83  84  85  86  87
+			 88  89  90  91  92  93  94  95
+			 96  97  98  99 100 101 102 103
+			104 105 106 107 108 109 110 111
+			112 113 114 115 116 117 118 119
+			120 121 122 123 124 125 126 127
+			128 129 130 131 132 133 134 135
+			136 137 138 139 140 141 142 143
+			144 145 146 147 148 149 150 151
+			152 153 154 155 156 157 158 159
+			160 161 162 163 164 165 166 167
+			168 169 170 171 172 173 174 175
+			176 177 178 179 180 181 182 183
+			184 185 186 187 188 189 190 191
+			192 193 194 195 196 197 198 199
+			200 201 202 203 204 205 206 207
+			208 209 210 211 212 213 214 215
+			216 217 218 219 220 221 222 223
+			224 225 226 227 228 229 230 231
+			232 233 234 235 236 237 238 239
+			240 241 242 243 244 245 246 247
+			248 249 250 251 252 253 254 255
+		>;
+		default-brightness-level = <80>;
+		enable-gpios = <&gpio2 RK_PC1 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&backlight_en>;
+		status = "okay";
+	};
+
+	/*
+	 * 原厂 /smdtio（AIOT3588A 变体）。驱动按 gpio_names 逐项找 <name>-gpio，
+	 * 按 gpio_input_output / gpio_default_value 设置方向与初值。极性取
+	 * DT 里的 GPIO_ACTIVE_* 标志。
+	 */
+	smdtio: smdtio {
+		compatible = "cai,gpio";
+		bootph-all;
+		pinctrl-names = "default";
+		pinctrl-0 = <&smdtio_gpio>;
+		status = "okay";
+
+		blue_led-gpio     = <&gpio4 RK_PA5 GPIO_ACTIVE_HIGH>;
+		red_led-gpio      = <&pca9555 4 GPIO_ACTIVE_HIGH>;
+		usb0_power-gpio   = <&pca9555 0 GPIO_ACTIVE_HIGH>;
+		usb1_power-gpio   = <&pca9555 7 GPIO_ACTIVE_HIGH>;
+		usb2_power-gpio   = <&pca9555 1 GPIO_ACTIVE_HIGH>;
+		4g_power-gpio     = <&pca9555 5 GPIO_ACTIVE_HIGH>;
+		4g_reset-gpio     = <&pca9555 3 GPIO_ACTIVE_LOW>;
+		4g_disable-gpio   = <&pca9555 8 GPIO_ACTIVE_HIGH>;
+
+		gpio_names = "blue_led", "red_led", "usb0_power",
+			     "usb1_power", "usb2_power",
+			     "4g_power", "4g_reset", "4g_disable";
+		gpio_input_output = "output", "output", "output", "output",
+				    "output", "output", "output", "output";
+		gpio_default_value = "low", "high", "high", "high",
+				     "high", "low", "low", "low";
+	};
+
+	/* rkweb: in-U-Boot web flasher */
+	rkdev-web {
+		bootph-all;
+		compatible = "rkdev,web";
+		self = "mmc0";
+		targets = "mmc0", "usb0";
+		port = <80>;
+		window = <0x100000>;
+		/* address = "192.168.5.88"; netmask = "255.255.255.0"; gateway = "192.168.5.1"; */
+		allow-full-write;
+	};
+};
+
+&pinctrl {
+	smdtio {
+		smdtio_gpio: smdtio-gpio {
+			rockchip,pins =
+				<4 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	/* DSI1 背光使能 GPIO2_PC1 */
+	backlight {
+		backlight_en: backlight-en {
+			rockchip,pins = <2 RK_PC1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	/* DSI1 panel 复位 GPIO1_PC4 (低有效) */
+	lcd {
+		dsi1_rst_gpio: dsi1-rst-gpio {
+			rockchip,pins = <1 RK_PC4 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	/* i2c6m0_xfer 已在 rk3588-base-pinctrl.dtsi 定义，直接用即可 */
+};
+
+/* GMAC1: 内核 dts 用 gmac1(fe1c0000) + 通用 c22 PHY@1 */
+&gmac1 {
+	bootph-all;
+	status = "okay";
+	clock_in_out = "output";
+	phy-mode = "rgmii-rxid";
+	tx_delay = <0x43>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&gmac1_miim &gmac1_tx_bus2 &gmac1_rx_bus2
+		     &gmac1_rgmii_clk &gmac1_rgmii_bus>;
+	snps,reset-gpio = <&gpio3 RK_PB7 GPIO_ACTIVE_LOW>;
+	snps,reset-active-low;
+	snps,reset-delays-us = <0 20000 100000>;
+	phy-handle = <&rgmii_phy>;
+};
+
+&mdio1 {
+	bootph-all;
+	rgmii_phy: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x1>;
+	};
+};
+
+/* eMMC: 内核 dts 是 HS400 ES */
+&sdhci {
+	bootph-all;
+	bus-width = <8>;
+	no-sdio;
+	no-sd;
+	non-removable;
+	max-frequency = <200000000>;
+	mmc-hs400-1_8v;
+	mmc-hs400-enhanced-strobe;
+	status = "okay";
+};
+
+&sdmmc {
+	bootph-all;
+	bus-width = <4>;
+	cap-mmc-highspeed;
+	cap-sd-highspeed;
+	no-sdio;
+	no-mmc;
+	disable-wp;
+	status = "okay";
+};
+
+&uart2 {
+	bootph-all;
+	status = "okay";
+};
+
+/* ---- i2c6: PCA9555 扩展 IO + STM8S00K3 MCU ---- */
+&i2c6 {
+	bootph-all;
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c6m0_xfer>;
+
+	pca9555: pca9555@20 {
+		compatible = "nxp,pca9555";
+		reg = <0x20>;
+		status = "okay";
+		gpio-controller;
+		#gpio-cells = <2>;
+		vcc-supply = <&vcc_3v3_s0>;
+	};
+
+	mcuinf: mcuinf@62 {
+		compatible = "smdtmcu,STM8S00K3";
+		reg = <0x62>;
+		status = "okay";
+		/* 喂狗相关参数由驱动默认值接管；这里只保留设备身份 */
+	};
+};
+
+/* ---- USB ---- */
+&u2phy0 {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy0_otg {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy1 {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy1_otg {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy2 {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy2_host {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy3 {
+	bootph-all;
+	status = "okay";
+};
+
+&u2phy3_host {
+	bootph-all;
+	status = "okay";
+};
+
+&usb_host0_ehci {
+	bootph-all;
+	status = "okay";
+};
+
+&usb_host0_ohci {
+	bootph-all;
+	status = "okay";
+};
+
+&usb_host1_ehci {
+	bootph-all;
+	status = "okay";
+};
+
+&usb_host1_ohci {
+	bootph-all;
+	status = "okay";
+};
+
+&usbdrd3_0 {
+	bootph-all;
+	status = "okay";
+};
+
+&usbdrd_dwc3_0 {
+	bootph-all;
+	dr_mode = "peripheral";
+	status = "okay";
+};
+
+&usbhost3_0 {
+	bootph-all;
+	status = "okay";
+};
+
+&usbhost_dwc3_0 {
+	bootph-all;
+	dr_mode = "host";
+	status = "okay";
+};
+
+&usbdrd3_1 {
+	bootph-all;
+	status = "okay";
+};
+
+&usbdrd_dwc3_1 {
+	bootph-all;
+	dr_mode = "host";
+	maximum-speed = "high-speed";
+	status = "okay";
+};
+
+/* ================= DSI1 21" 屏 ================= */
+
+/* VOP2 打开，vp3 -> DSI1 */
+&vop {
+	status = "okay";
+};
+
+&vop_mmu {
+	status = "okay";
+};
+
+/* 板级 panel：21" 1920x1080@148.5MHz，4lane RGB888，init sequence 逐字节照内核 dts */
+&dsi1 {
+	status = "okay";
+
+	dsi1_panel: panel@0 {
+		status = "okay";
+		compatible = "simple-panel-dsi";
+		reg = <0>;
+		backlight = <&backlight>;
+		power-supply = <&vcc3v3_lcd_n>;
+		reset-gpios = <&gpio1 RK_PC4 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&dsi1_rst_gpio>;
+		reset-delay-ms = <120>;
+		init-delay-ms = <120>;
+		prepare-delay-ms = <120>;
+		enable-delay-ms = <120>;
+		unprepare-delay-ms = <120>;
+		disable-delay-ms = <120>;
+		/* VIDEO(1)|VIDEO_BURST(2)|NO_EOT(0x200)|LPM(0x800) = 0xa03 */
+		dsi,flags = <0xa03>;
+		dsi,format = <0>;   /* MIPI_DSI_FMT_RGB888 */
+		dsi,lanes = <4>;
+		panel-init-sequence = [
+			13 14 02 27 AA
+			13 14 02 48 02
+			13 14 02 B6 20
+			13 14 02 01 80
+			13 14 02 02 38
+			13 14 02 03 47
+			13 14 02 04 46
+			13 14 02 05 14
+			13 14 02 06 46
+			13 14 02 07 00
+			13 14 02 08 03
+			13 14 02 09 05
+			13 14 02 0A 03
+			13 14 02 0B 82
+			13 14 02 0C 10
+			13 14 02 0D 01
+			13 14 02 0E 80
+			13 14 02 0F 20
+			13 14 02 10 20
+			13 14 02 11 03
+			13 14 02 12 1B
+			13 14 02 13 63
+			13 14 02 14 01
+			13 14 02 15 23
+			13 14 02 16 40
+			13 14 02 17 00
+			13 14 02 18 01
+			13 14 02 19 23
+			13 14 02 1A 40
+			13 14 02 1B 00
+			13 14 02 1E 46
+			13 14 02 51 30
+			13 14 02 1F 10
+			13 14 02 2A 01
+			13 14 02 27 55
+		];
+		panel-exit-sequence = [
+			05 00 01 28
+			05 00 01 10
+		];
+
+		display-timings {
+			native-mode = <&dsi1_timing>;
+
+			dsi1_timing: timing0 {
+				clock-frequency = <148500000>;
+				hactive = <1920>;
+				vactive = <1080>;
+				hfront-porch = <160>;
+				hsync-len = <20>;
+				hback-porch = <100>;
+				vfront-porch = <10>;
+				vsync-len = <10>;
+				vback-porch = <25>;
+				hsync-active = <0>;
+				vsync-active = <0>;
+				de-active = <0>;
+				pixelclk-active = <0>;
+			};
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				panel_in_dsi1: endpoint {
+					remote-endpoint = <&dsi1_out_panel>;
+				};
+			};
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			dsi1_out_panel: endpoint {
+				remote-endpoint = <&panel_in_dsi1>;
+			};
+		};
+	};
+};
+
+/* VOP vp3 -> DSI1 输入端点打开 */
+&dsi1_in_vp3 {
+	status = "okay";
+};
+
+/* PWM1 供背光 */
+&pwm1 {
+	status = "okay";
+};
+
+/* display route：VP3 -> DSI1，logo 居中。rkweb 用 force-output 保证无 HPD 也点亮 */
+&display_subsystem {
+	status = "okay";
+
+	route {
+		route_dsi1: route-dsi1 {
+			status = "okay";
+			connect = <&vp3_out_dsi1>;
+			logo,uboot = "logo.bmp";
+			logo,kernel = "logo_kernel.bmp";
+			logo,mode = "center";
+			charge_logo,mode = "center";
+			logo,bpp = <32>;
+			force-output;
+			force_timing {
+				clock-frequency = <148500000>;
+				hactive = <1920>;
+				vactive = <1080>;
+				hfront-porch = <160>;
+				hsync-len = <20>;
+				hback-porch = <100>;
+				vfront-porch = <10>;
+				vsync-len = <10>;
+				vback-porch = <25>;
+				hsync-active = <0>;
+				vsync-active = <0>;
+				de-active = <0>;
+				pixelclk-active = <0>;
+			};
+		};
+	};
+};

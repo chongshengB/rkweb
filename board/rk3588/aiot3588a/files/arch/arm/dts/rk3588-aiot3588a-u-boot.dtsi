@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * AIOT3588A U-Boot glue: 拉入 Rockchip U-Boot dtsi（带 rk3588-base.dtsi），
+ * 设定 SPL 启动顺序。外设覆盖在 rk3588-aiot3588a-over.dtsi 里，最后追加。
+ */
+
+#include "rk3588-u-boot.dtsi"
+
+/ {
+	chosen {
+		u-boot,spl-boot-order = "same-as-spl", &sdhci, &sdmmc;
+	};
+};
+
+/* 这套构建不带 BL32：别把 optee 节点带出去，否则会按 TEE 去调 SMC */
+&{/firmware} {
+	/delete-node/ optee;
+};
