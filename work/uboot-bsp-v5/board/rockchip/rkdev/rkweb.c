@@ -40,6 +40,15 @@
 #include "rkweb.h"
 #include "rkweb_layout.h"
 
+/*
+ * SMDT MCU watchdog keep-alive.  On boards with the STM8S00K3 companion MCU
+ * (CONFIG_SMDT_MCU) the driver provides the strong symbol; everywhere else
+ * this weak no-op is used so long web-flash sessions do not fail to link.
+ */
+void __weak smdtmcu_feed(void) { }
+
+static ulong mcu_feed_at;
+
 struct rkweb g_rkweb;
 struct rkweb_job g_job;
 
@@ -846,6 +855,7 @@ int rkweb_serve(void)
 
 	w->running = true;
 	start = get_timer(0);
+	mcu_feed_at = start;
 	rkweb_touch();
 	printf("rkweb: ready at http://%s/  (Ctrl+C to leave)\n", w->ip);
 
@@ -855,6 +865,13 @@ int rkweb_serve(void)
 		w->rx_poll++;
 		if (rx > 0)
 			w->rx_pkts += (ulong)rx;
+
+		/* Keep the SMDT companion-MCU watchdog fed while serving.
+		 * ~1s cadence is well inside the 5s vendor feed interval. */
+		if (get_timer(mcu_feed_at) >= 1000) {
+			smdtmcu_feed();
+			mcu_feed_at = get_timer(0);
+		}
 
 		sys_check_timeouts();
 		rkweb_http_poll();
