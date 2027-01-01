@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Kenexs V521 (RK3588) device tree for U-Boot / rkweb.
+ *
+ * Board: LPDDR4, 2x GMAC + 5x PCIe (4x LAN + 1x NGFF/M.2),
+ *        RK806 PMIC on SPI2, eMMC on sdhci, SD on sdmmc.
+ *
+ * Source-form DTS: SoC nodes, clocks and resets come from rk3588.dtsi via
+ * labels/macros, so clock IDs always match U-Boot's rk3588-cru.h. The
+ * board-specific wiring lives in rk3588-v521-over.dtsi (appended last) and
+ * the SPL bootph tags come from the standard rk3588-u-boot.dtsi chain.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3588.dtsi"
+
+/ {
+	model = "Kenexs V521 Board";
+	compatible = "rockchip,kenexs-v521", "rockchip,rk3588";
+
+	aliases {
+		ethernet0 = &gmac0;
+		ethernet1 = &gmac1;
+		mmc0 = &sdhci;
+		mmc1 = &sdmmc;
+		serial0 = &uart2;
+	};
+
+	chosen {
+		stdout-path = "serial2:1500000n8";
+	};
+};

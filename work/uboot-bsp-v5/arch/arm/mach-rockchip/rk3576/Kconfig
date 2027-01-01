@@ -1,5 +1,11 @@
 if ROCKCHIP_RK3576
 
+config TARGET_RKWEB_RK3576
+	bool "RK3576 board with U-Boot web flasher (rkweb)"
+	select BOARD_LATE_INIT
+	help
+	  Same boot flow as the rkdev target but for RK3576.
+
 config TARGET_EVB_RK3576
 	bool "EVB_RK3576"
 	select BOARD_LATE_INIT
