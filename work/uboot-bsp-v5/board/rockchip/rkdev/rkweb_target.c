@@ -215,16 +215,20 @@ void rkweb_target_scan(const char *only)
 		if (ifaces[i].cls == UCLASS_NVME) {
 			struct udevice *bus, *dev;
 			ofnode node;
+			const char *pcie_compat;
 			int npci = 0;
 
 			uclass_probe_all(UCLASS_PHY);
 			uclass_probe_all(UCLASS_REGULATOR);
 
+			pcie_compat = IS_ENABLED(CONFIG_ROCKCHIP_RK3576) ?
+				      "rockchip,rk3576-pcie" :
+				      "rockchip,rk3588-pcie";
 			for (node = ofnode_by_compatible(ofnode_null(),
-							 "rockchip,rk3588-pcie");
+							 pcie_compat);
 			     ofnode_valid(node);
 			     node = ofnode_by_compatible(node,
-							 "rockchip,rk3588-pcie")) {
+							 pcie_compat)) {
 				int br;
 
 				if (!ofnode_is_enabled(node)) {
@@ -557,6 +561,10 @@ static const char *rkweb_board_name(void)
 #define RK3588_OS_REG2_OFF	0x208	/* os_reg[2] */
 #define RK3588_OS_REG4_OFF	0x210	/* os_reg[4] */
 
+/* RK3576：PMU1GRF = 0x26026000，os_reg2 @ 0x208，单次调用即全部通道 */
+#define RK3576_PMU1GRF_BASE	0x26026000UL
+#define RK3576_OS_REG2_OFF	0x208
+
 unsigned long rkweb_ram_mb(void)
 {
 	const char *env = env_get("rkweb_ram_mb");
@@ -566,12 +574,18 @@ unsigned long rkweb_ram_mb(void)
 	if (env && *env)
 		return simple_strtoul(env, NULL, 10);
 
-	sz = rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF) +
-	     rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF);
+	if (IS_ENABLED(CONFIG_ROCKCHIP_RK3576)) {
+		sz = rockchip_sdram_size(RK3576_PMU1GRF_BASE + RK3576_OS_REG2_OFF);
+		debug("rkweb: dram(rk3576) reg2=%08x size=%zu\n",
+		      readl((void *)(RK3576_PMU1GRF_BASE + RK3576_OS_REG2_OFF)), sz);
+	} else {
+		sz = rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF) +
+		     rockchip_sdram_size(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF);
 
-	debug("rkweb: dram reg2=%08x reg4=%08x size=%zu\n",
-	      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF)),
-	      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF)), sz);
+		debug("rkweb: dram reg2=%08x reg4=%08x size=%zu\n",
+		      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG2_OFF)),
+		      readl((void *)(RK3588_PMU1GRF_BASE + RK3588_OS_REG4_OFF)), sz);
+	}
 
 	if (!sz) {
 		for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)

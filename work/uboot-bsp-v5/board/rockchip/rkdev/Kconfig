@@ -1,4 +1,4 @@
-if TARGET_RKDEV
+if TARGET_RKDEV || TARGET_RKWEB_RK3576
 
 config SYS_BOARD
 	default "rkdev"

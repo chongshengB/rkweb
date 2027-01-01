@@ -42,6 +42,21 @@ DECLARE_GLOBAL_DATA_PTR;
 #define RKDEV_BCB_CMD_LOADER_ALT	"loader"
 
 #ifdef CONFIG_USB_DWC3
+/* RK3576：OTG 口 dwc3@23000000，U-Boot 里 rockusb 只走 USB2 高速 */
+#if IS_ENABLED(CONFIG_ROCKCHIP_RK3576)
+#define CRU_BASE		0x27800000
+#define U3PHY_BASE		0
+
+static struct dwc3_device dwc3_device_data = {
+	.maximum_speed = USB_SPEED_HIGH,
+	.base = 0x23000000,
+	.dr_mode = USB_DR_MODE_PERIPHERAL,
+	.hsphy_mode = USBPHY_INTERFACE_MODE_UTMIW,
+	.index = 0,
+	.dis_u2_susphy_quirk = 1,
+	.dis_u1u2_quirk = 1,
+};
+#else
 #define CRU_BASE		0xfd7c0000
 #define CRU_SOFTRST_CON42	0x0aa8
 #define U3PHY_BASE		0xfed80000
@@ -55,6 +70,7 @@ static struct dwc3_device dwc3_device_data = {
 	.dis_u2_susphy_quirk = 1,
 	.dis_u1u2_quirk = 1,
 };
+#endif
 
 #if defined(CONFIG_CMD_ROCKUSB)
 int rkusb_dev_bind_to_udc_data(struct udevice *dev)
@@ -69,10 +85,12 @@ int rkusb_dev_bind_to_udc_data(struct udevice *dev)
 
 bool rkusb_usb3_capable(void)
 {
-	return true;
+	/* RK3576 OTG 只跑 USB2 高速 */
+	return !IS_ENABLED(CONFIG_ROCKCHIP_RK3576);
 }
 #endif
 
+#if !IS_ENABLED(CONFIG_ROCKCHIP_RK3576)
 static void usb_reset_otg_controller(void)
 {
 	writel(0x00100010, CRU_BASE + CRU_SOFTRST_CON42);
@@ -80,17 +98,20 @@ static void usb_reset_otg_controller(void)
 	writel(0x00100000, CRU_BASE + CRU_SOFTRST_CON42);
 	mdelay(1);
 }
+#endif
 
 int board_usb_init(int index, enum usb_init_type init)
 {
 	u32 ret = 0;
 
-	usb_reset_otg_controller();
+	if (U3PHY_BASE) {
+		usb_reset_otg_controller();
 
-	ret = rockchip_u3phy_uboot_init(U3PHY_BASE);
-	if (ret) {
-		rkusb_force_to_usb2(true);
-		dwc3_device_data.maximum_speed = USB_SPEED_HIGH;
+		ret = rockchip_u3phy_uboot_init(U3PHY_BASE);
+		if (ret) {
+			rkusb_force_to_usb2(true);
+			dwc3_device_data.maximum_speed = USB_SPEED_HIGH;
+		}
 	}
 
 	return dwc3_uboot_init(&dwc3_device_data);
