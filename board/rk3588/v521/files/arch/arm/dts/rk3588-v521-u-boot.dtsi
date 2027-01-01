@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * V521 U-Boot glue.
+ *
+ * Pulls in the standard Rockchip U-Boot dtsi chain, which brings
+ * rk3588-base.dtsi and all the SPL bootph-* tags for MMC/CRU/pinctrl/UART.
+ * Board-specific peripheral overrides live in rk3588-v521-over.dtsi, which
+ * the build appends last via CONFIG_DEVICE_TREE_INCLUDES.
+ */
+
+#include "rk3588-u-boot.dtsi"
+
+/ {
+	chosen {
+		u-boot,spl-boot-order = "same-as-spl", &sdhci, &sdmmc;
+	};
+};
+
+/* This build has no BL32: drop the optee node so nothing calls into TEE. */
+&{/firmware} {
+	/delete-node/ optee;
+};
